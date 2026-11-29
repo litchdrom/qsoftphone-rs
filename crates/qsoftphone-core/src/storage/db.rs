@@ -109,6 +109,21 @@ impl Db {
                     ON calls(started_at);
                 CREATE INDEX IF NOT EXISTS idx_calls_call_id
                     ON calls(call_id);
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id TEXT    NOT NULL DEFAULT '',
+                    peer       TEXT    NOT NULL DEFAULT '',
+                    peer_name  TEXT    NOT NULL DEFAULT '',
+                    direction  TEXT    NOT NULL DEFAULT 'incoming',
+                    body       TEXT    NOT NULL DEFAULT '',
+                    sent_at    INTEGER NOT NULL DEFAULT 0,
+                    read       INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_messages_peer
+                    ON messages(peer);
+                CREATE INDEX IF NOT EXISTS idx_messages_sent_at
+                    ON messages(sent_at);
                 "#,
             )?;
             Ok(())
@@ -215,7 +230,7 @@ mod tests {
                 )?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(tables, vec!["accounts", "calls", "contacts"]);
+            assert_eq!(tables, vec!["accounts", "calls", "contacts", "messages"]);
             Ok(())
         })
         .unwrap();

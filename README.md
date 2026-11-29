@@ -412,6 +412,12 @@ which is a flag on the crate that is already there, and the minimized
 window is read out of egui's own viewport state. The Windows tree is
 still **324** package names, measured the same way.
 
+**M6.34 added no package.** The `MESSAGE` request is built with
+rsipstack's own `make_request`, the messages are stored with the
+`rusqlite` that was already there, and the page is egui. The Windows tree
+is still **324** package names, and the lock file is still **600**
+entries — unchanged since the tray.
+
 ### Deviations from the brief's pins
 
 * `rusqlite = "0.41"` — the brief said "0.3x"; 0.41 is the current
@@ -6976,6 +6982,188 @@ packages**, the same as M6.32.
 
 ---
 
+## M6.34 — The text messages
+
+*"It's would be nice to have text messages in softphone with SIP SIMPLE."*
+*"Could you print status if message was failed in some reason?"*
+
+A message is a line of text with a number on it. It is not a call: there
+is no media, no dialog and nothing to hang up — the request is answered
+and forgotten.
+
+This is the **MESSAGE** method of RFC 3428, and this milestone is the half
+that needs no subscription: the messages themselves, in and out, and the
+page that shows them. The SIP SIMPLE half — the `message-summary`
+subscription and the `Messages-Waiting` header of RFC 3840 — is **M6.35**.
+
+### What happens
+
+The **Messages** page is a page of its own, beside Call and History:
+
+* on the left, the **conversations** — one per number, the newest first,
+  the last message said under the number, and the number of messages
+  nobody has read beside it;
+* on the right, the **conversation that is open** — the messages, oldest
+  first, and the composer at the bottom;
+* in the tab, the **unread count**: `Messages (2)`.
+
+**Enter** sends, and so does the **Send** button. The composer is emptied
+**when the answer says the message went out** — and not one moment
+before.
+
+A message that comes in is stored before it is shown, so it is still there
+after the app is closed. The conversation is keyed by the **number**, not
+by the URI: `sip:6666@host` and `sip:6666@10.0.0.1` are one conversation,
+because the number is what the user recognises.
+
+### The request is built by hand
+
+rsipstack 0.7.9 has no out-of-dialog request of its own, so the `MESSAGE`
+is built the way M6.7 built the Busy Lamp Field's `SUBSCRIBE` — on the
+template in `blf.rs`. The stack supplies the `Via`, the `Call-ID`, the
+`From` with its tag, the `To`, the `CSeq` and the `User-Agent`; two
+headers are added here, and they are the two that make it a message:
+
+```text
+Content-Type: text/plain; charset=utf-8
+Content-Length: 11
+```
+
+The charset is named on purpose (RFC 3428 §3.1): a peer reading the body
+knows the text is UTF-8 and does not have to guess at a code page.
+
+A server that wants credentials answers `401 Unauthorized` first (RFC
+3261 §8.1.3.2), and the request goes out again — the **same dialog**, with
+the same Call-ID and the same `From` tag, a new CSeq and a new branch. The
+digest is computed for the `MESSAGE` method, not for the method of the
+request that came before it.
+
+### The answer comes first
+
+The `200 OK` goes out **before** the text is read. A `MESSAGE` that is not
+answered is a message the peer sends again — and then the user sees it
+twice.
+
+The `MESSAGE` is routed **before** the in-dialog branch. RFC 3428 lets a
+peer send a message inside a call's dialog as well as outside one, and an
+in-dialog message carries a `To` tag: without this branch it would go to
+the call layer, which has no dialog for it and would drop it without an
+answer.
+
+### A message that did not go out is not a message
+
+A message that failed is **not stored** and it **does not appear in the
+conversation** as if it had gone. What the user gets is the **status
+line**, which says what happened:
+
+```text
+The message to 105 did not go out: the server answered 404
+```
+
+and the **composer keeps the text**, so it can be sent again. The
+composer is emptied only when the answer says the message went out
+(`The message to 105 is on its way.`).
+
+That is the second thing the user asked for — *"print status if message
+was failed in some reason"* — and it is a status line, not a dialog: the
+app's status line is where it says things (M4.7), and a message that
+failed is not worth a window that has to be dismissed.
+
+### The messages are stored, and the count is computed
+
+The `messages` table lives beside the `calls` and the `contacts` tables,
+with an index on the peer and one on the time. The conversations are one
+query, and it is the query that has to be right:
+
+```sql
+SELECT peer, peer_name, body, sent_at, unread FROM (
+     SELECT id, peer, peer_name, body, sent_at,
+            ROW_NUMBER() OVER (PARTITION BY peer
+                               ORDER BY sent_at DESC, id DESC) AS rank,
+            SUM(CASE WHEN direction = 'incoming' AND read = 0
+                     THEN 1 ELSE 0 END)
+                OVER (PARTITION BY peer) AS unread
+     FROM messages
+ )
+ WHERE rank = 1
+ ORDER BY sent_at DESC, id DESC
+```
+
+`ROW_NUMBER()` picks the newest message of each peer — one row per
+conversation — and the window `SUM` counts what has not been read beside
+it. The newest row wins a tie, so a message that was stored late still
+shows up on top.
+
+The database is **never touched on the interface thread** (§3, §6): the
+UI sends a command over a channel, a task on the runtime does the work on
+the blocking pool, and the whole state comes back over another channel —
+the conversations, the messages of the open conversation and the unread
+count, so the interface has one state to keep and not three that can
+disagree.
+
+### What is proved, and how
+
+* **A `MESSAGE` that arrives is answered, and the text is published.**
+  Over a real UDP socket (`crates/qsoftphone-sip/tests/messages.rs`): the
+  peer sends a `MESSAGE`, the app answers `200 OK` with a `To` tag, and
+  the bus carries the peer (`6666`), the name (`Alice`) and the text
+  (`hello there`).
+* **A `MESSAGE` that goes out carries the text and the length.** The same
+  test reads the request off the wire: `Content-Type: text/plain;
+  charset=utf-8` and a `Content-Length` that matches the body.
+* **A refused message is a failure, not a message.** The peer answers
+  `403 Forbidden`; the bus carries `Failed`, and nothing is stored.
+* **A challenge is answered.** The peer answers `401 Unauthorized` with a
+  `WWW-Authenticate: Digest`; the retry goes out on the same Call-ID with
+  the CSeq bumped to 2 and `username="104"` in the digest.
+* **Against the user's own Asterisk 22.8.0** at `193.178.169.164:5161`:
+  the app sent `MESSAGE sip:105@193.178.169.164:5161` with
+  `Content-Type: text/plain; charset=utf-8`; the PBX answered
+  `401 Unauthorized` with `realm="asterisk"`; the request went out again
+  with the digest on the same Call-ID and CSeq 2; the PBX answered
+  `200 OK`, and the log says `the message was sent peer=105`.
+* **And the failure, on the same PBX.** Before the user's dialplan had
+  the `MESSAGE`, the same request was answered `404 Not Found`; the log
+  says `the message could not be sent peer=105 error=the server answered
+  404`, the status line said `The message to 105 did not go out: the
+  server answered 404`, and the text stayed in the composer.
+* **And the incoming direction, to the app's own socket.** A `MESSAGE`
+  from `sip:6666@10.251.4.193` with the body `hello there` was answered
+  `SIP/2.0 200 OK` (with a `To` tag), the log says `a message came in
+  peer=6666`, and the page showed the conversation **Alice (6666)**, the
+  message under it, and **Messages (1)** on the tab.
+* **The six app-level tests.** The page draws; the open conversation shows
+  its messages; the unread count is on the tab; a message that came in is
+  stored and counted; a message that did not go out says so and keeps the
+  text; a message that went out empties the composer.
+
+### What is *not* in M6.34
+
+* **The SIP SIMPLE subscription.** The `message-summary` subscription and
+  the `Messages-Waiting` header are **M6.35**: the server's own count of
+  the messages that are waiting, and the light that says there is one.
+* **A conversation list from the server.** The list on the left is the
+  **local** history — what this softphone sent and what it received.
+  Asterisk's `res_pjsip_messaging` keeps no chat history to hand out.
+* **Group messages.** A message to several peers is several requests, and
+  this build sends one at a time.
+* **Delivery reports.** There is no `message/cpid` and no delivery
+  notification: a message that went out is a message that went out, and
+  the answer that said so is the report.
+* **The `Content-Type` of an incoming message is not checked.** The body
+  is shown as text whatever it says it is — which is the right thing for
+  a softphone that wants to show the message, and is not the same as
+  understanding it.
+
+### The dependency cost: nothing
+
+No new package: the request is built on rsipstack's own `make_request`,
+the storage is the `rusqlite` that was already there, and the page is
+egui. The Windows tree is still **324** package names, measured the same
+way.
+
+---
+
 ## Policy decisions
 
 Taken from the brief, recorded here so they are not re-litigated:
@@ -7055,6 +7243,7 @@ Taken from the brief, recorded here so they are not re-litigated:
 | **M6.31** | The tray that **listens**: the tray's events are read instead of thrown away, and everything that happens while the app is out of sight happens in the app's **logic** — so a call that comes in brings the window back, the icon says what the app is doing, and **Show**, **Hide** and **Quit** do what they say | **done** |
 | **M6.32** | The **call bar**: a call that comes in while the app is in the tray is said in a small window of its own — the caller, the number, the account, **Answer** and **Decline** — in the bottom right above the tray; answering brings the main window up, declining leaves the app in the tray, and the tray's tooltip names the caller | **done** |
 | **M6.33** | The **tray click** and the **minimized window**: a **left** click on the tray icon brings the window back and nothing else comes up, the menu (**Show**, **Hide**, **Quit**) is on the **right** click, and a call that comes in while the window is **minimized** opens the call bar as well | **done** |
+| **M6.34** | The **text messages**: the SIP `MESSAGE` of RFC 3428 in and out — a **Messages** page with the conversations, the open conversation, the composer and the unread count, the requests built by hand with the digest retry, the `200 OK` answered before the text is read, and a message that did not go out **said so** on the status line with the text left in the composer | **done** |
 | M6 | Settings & polish: accounts UI, transport selection, SIP domain, outbound proxy, ringtone, the feature codes of §5.9 | the ringtone is done in M6.1 and M6.2 |
 
 One milestone at a time; M3 does not start before M2 works end to end.
@@ -7118,7 +7307,7 @@ player lands.
 **Verified in this repository:**
 
 * `cargo build --workspace` succeeds (rustc 1.98.1, MSVC).
-* `cargo test --workspace` — 681 tests, all passing.
+* `cargo test --workspace` — 706 tests, all passing.
 * `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 * `cargo fmt --all --check` is clean.
 * `--smoke` starts the app, creates the directories, the log file and
@@ -7159,6 +7348,23 @@ player lands.
 * **The icon is the colour it says it is.** The pixels of the icon in
   the notification area, read off the screen: `58,160,108` — the green
   of *ready* — and the tooltip read `qsoftphone — ready`.
+* **A text message goes out to the user's own Asterisk 22.8.0**, at
+  `193.178.169.164:5161`, and comes back as sent: the request carried
+  `Content-Type: text/plain; charset=utf-8`, the PBX answered `401
+  Unauthorized` with `realm="asterisk"`, the retry went out on the same
+  Call-ID with the digest and CSeq 2, the PBX answered `200 OK`, and the
+  log says `the message was sent peer=105`.
+* **A message that did not go out says so, and keeps its text.** The same
+  PBX answered `404 Not Found` before the user's dialplan had the
+  `MESSAGE`: the log says `the message could not be sent peer=105 error=
+  the server answered 404`, the status line said `The message to 105 did
+  not go out: the server answered 404`, and nothing was stored.
+* **A `MESSAGE` that arrives is answered and shown.** A real `MESSAGE` to
+  the app's own UDP socket (`From: "Alice" <sip:6666@10.251.4.193>`,
+  body `hello there`) was answered `SIP/2.0 200 OK` with a `To` tag; the
+  log says `a message came in peer=6666`; the Messages page showed the
+  conversation **Alice (6666)** with the message under it, and the tab
+  badge read **Messages (1)**.
 * Account CRUD round-trips through SQLite, including the policy block.
 * The config file loads, saves and round-trips; a malformed file is an
   error, not a silent reset.
@@ -7749,6 +7955,25 @@ player lands.
   with `a=sendrecv`, and the interface is told about both.
 
 **Not verified:**
+
+* **A message the PBX sends to the app has not been seen arriving.** The
+  app's own direction is proved both ways: the outgoing `MESSAGE` reaches
+  the user's Asterisk 22.8.0 and is answered `200 OK`, and an incoming
+  `MESSAGE` to the app's own UDP socket is answered `200 OK` and shown on
+  the Messages page. What the **PBX** does with a message it is asked to
+  deliver is its own business, and on this PBX it does not: the
+  `MessageSend` in the user's own dialplan fails with `res_pjsip_messaging:
+  Could not find endpoint 'pjsip:104@193.178.169.164'` — the provider PBX
+  cannot resolve the app's AOR back to an endpoint, because the app
+  registers behind a NAT and the registrar reports the address the NAT
+  has. Nothing in the app can change that; what it takes is a
+  `MessageSend` target the PBX can resolve, or a `rewrite_contact` on the
+  endpoint that points at the app.
+* **The SIP SIMPLE half is not in M6.34.** The `message-summary`
+  subscription of RFC 3428 and the `Messages-Waiting` header of RFC 3840
+  — the *"messages are waiting"* light on the PBX — are **M6.35**. The
+  PBX says it can serve them: the `NOTIFY` it sends carries
+  `Allow-Events: message-summary, presence, dialog, refer`.
 
 * **The custom headers have not been seen on a real PBX.** The headers
   are proved on the wire against the peer in this repository — the

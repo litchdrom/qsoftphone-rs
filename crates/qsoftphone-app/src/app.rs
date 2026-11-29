@@ -20,6 +20,7 @@ use qsoftphone_core::model::history::{
     CallRecord, CallResult, Direction as HistoryDirection, LocalTime, classify_result,
     format_duration, history_direction,
 };
+use qsoftphone_core::model::message::{Conversation, MessageDirection, TextMessage};
 use qsoftphone_core::model::status::{
     EnterTrigger, HttpMethod, StatusAction, StatusDefinition, StatusHook,
 };
@@ -38,6 +39,7 @@ use qsoftphone_sip::{
 use crate::action::{self, ActionReport};
 use crate::callbar::{CallBar, CallBarAction, CallBarView};
 use crate::history::{HistoryService, HistoryUpdate};
+use crate::messages::{MessageService, MessageUpdate};
 use crate::picker::{Picked, Picker, Target};
 use crate::tray::{Tray, TrayAction, TrayState};
 
@@ -103,6 +105,21 @@ pub struct QSoftphoneApp {
     history_direction: Option<HistoryDirection>,
     /// The history row that is expanded.
     history_expanded: Option<i64>,
+    /// The text messages: the SIP layer, and the SQLite side of them.
+    message_manager: qsoftphone_sip::MessageManager,
+    message_service: MessageService,
+    /// The conversations the interface shows, the newest first.
+    message_conversations: Vec<Conversation>,
+    /// The messages of the open conversation.
+    message_lines: Vec<TextMessage>,
+    /// How many messages nobody has read.
+    message_unread: i64,
+    /// The conversation that is open — the number it is with.
+    message_peer: Option<String>,
+    /// What the composer holds.
+    message_text: String,
+    /// The number a new conversation is written to.
+    message_to: String,
     /// What the UI shows about each call, keyed by SIP Call-ID.
     call_views: HashMap<String, CallView>,
     /// The calls in the order they arrived.
@@ -339,6 +356,8 @@ enum View {
     Call,
     /// The call history.
     History,
+    /// The text messages.
+    Messages,
     /// The account settings.
     Account,
     /// The sound and the codecs.
@@ -675,6 +694,18 @@ impl QSoftphoneApp {
         // chosen.
         calls.set_auto_answer(config.auto_answer.clone());
         let blf = qsoftphone_sip::BlfManager::new(sessions.clone(), runtime.clone());
+        // The text messages: a bus of their own, so the published
+        // `CallEvent` contract — a port of the C++'s — stays a contract
+        // of **calls**. The registrar hands the bus to the incoming
+        // loop, and the interface drains the other end of it.
+        let (messages, message_events) = qsoftphone_sip::MessageBus::new();
+        let message_manager = qsoftphone_sip::MessageManager::new(
+            runtime.clone(),
+            sessions.clone(),
+            messages.clone(),
+            message_events,
+        );
+        let message_service = MessageService::new(runtime.clone(), db.clone(), wake.clone());
         let (media_updates_tx, media_updates) = std::sync::mpsc::channel();
         let (action_updates_tx, action_updates) = std::sync::mpsc::channel();
         let mut app = Self {
@@ -682,7 +713,12 @@ impl QSoftphoneApp {
             db,
             config,
             runtime: runtime.clone(),
-            registrations: RegistrationManager::new(runtime.clone(), sessions.clone(), bus.clone()),
+            registrations: RegistrationManager::new(
+                runtime.clone(),
+                sessions.clone(),
+                bus.clone(),
+                messages,
+            ),
             calls,
             blf,
             tray: None,
@@ -695,6 +731,14 @@ impl QSoftphoneApp {
             history_query: String::new(),
             history_direction: None,
             history_expanded: None,
+            message_manager,
+            message_service,
+            message_conversations: Vec::new(),
+            message_lines: Vec::new(),
+            message_unread: 0,
+            message_peer: None,
+            message_text: String::new(),
+            message_to: String::new(),
             call_views: HashMap::new(),
             call_order: Vec::new(),
             active_call_id: None,
@@ -1535,6 +1579,142 @@ impl QSoftphoneApp {
                 }
             }
         }
+    }
+
+    /// Drain the messages that arrived since the last frame.
+    ///
+    /// Two channels arrive here: the SIP layer's — a message that came
+    /// in, or one that went out — and SQLite's — the state of the
+    /// conversations. A message that came in is **stored** before it is
+    /// shown, so it is still there after the app is closed.
+    fn drain_messages(&mut self) {
+        for update in self.message_manager.drain() {
+            match update {
+                qsoftphone_sip::MessageUpdate::Delivered {
+                    account_id,
+                    peer,
+                    peer_name,
+                    body,
+                    direction,
+                } => {
+                    self.take_a_message(&account_id, &peer, &peer_name, &body, direction);
+                }
+                qsoftphone_sip::MessageUpdate::Failed { peer, reason, .. } => {
+                    self.report_a_failed_message(&peer, &reason);
+                }
+            }
+        }
+
+        for update in self.message_service.drain() {
+            match update {
+                MessageUpdate::State {
+                    conversations,
+                    messages,
+                    unread,
+                } => {
+                    self.message_conversations = conversations;
+                    self.message_lines = messages;
+                    self.message_unread = unread;
+                }
+                MessageUpdate::Failed(error) => {
+                    self.status = format!("The messages could not be read: {error}");
+                }
+            }
+        }
+    }
+
+    /// Take a message that came in, or one that went out.
+    ///
+    /// The message is **stored** before it is shown, so it is still there
+    /// after the app is closed — and the composer is emptied only for a
+    /// message that went out.
+    fn take_a_message(
+        &mut self,
+        account_id: &str,
+        peer: &str,
+        peer_name: &str,
+        body: &str,
+        direction: MessageDirection,
+    ) {
+        let incoming = direction == MessageDirection::Incoming;
+        let message = TextMessage {
+            id: 0,
+            account_id: account_id.to_string(),
+            peer: peer.to_string(),
+            peer_name: peer_name.to_string(),
+            direction,
+            body: body.to_string(),
+            sent_at: now_ms(),
+            read: !incoming,
+        };
+        self.message_service.record(message);
+
+        if incoming {
+            self.status = format!("A message came in from {peer}.");
+        } else {
+            // The composer is emptied **now** — the message went out. A
+            // text the user typed in the meantime is left alone.
+            if self.message_text.trim() == body.trim() {
+                self.message_text.clear();
+            }
+            self.status = format!("The message to {peer} is on its way.");
+        }
+    }
+
+    /// Say that a message did not go out.
+    ///
+    /// The **status line** says it, and the text stays in the composer:
+    /// a message that did not go out is not a message, and the user has
+    /// to be able to send it again.
+    fn report_a_failed_message(&mut self, peer: &str, reason: &str) {
+        self.status = format!("The message to {peer} did not go out: {reason}");
+    }
+
+    /// Send the text in the composer.
+    ///
+    /// The message goes out from the selected account. The composer is
+    /// **not** emptied here: the message may still fail, and a message
+    /// that did not go out is not a message — the text has to stay where
+    /// it is, to be sent again. The composer is emptied when the answer
+    /// comes back, in [`QSoftphoneApp::drain_messages`].
+    fn send_the_message(&mut self) {
+        let text = self.message_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let peer = match self.message_peer.clone() {
+            Some(peer) => peer,
+            None => self.message_to.trim().to_string(),
+        };
+        if peer.is_empty() {
+            self.status = "A message needs a number to go to.".to_string();
+            return;
+        }
+        let Some(account) = self.selected_account() else {
+            self.status = "No account is selected.".to_string();
+            return;
+        };
+
+        match self.message_manager.send(&account.id, &peer, &text) {
+            Ok(()) => {
+                // The conversation is opened, so the message that goes out
+                // shows up in it.
+                if self.message_peer.is_none() {
+                    self.message_peer = Some(peer.clone());
+                    self.message_service.open(&peer);
+                }
+                self.status = format!("The message to {peer} is on its way.");
+            }
+            Err(e) => {
+                self.status = format!("The message to {peer} did not go out: {e}");
+            }
+        }
+    }
+
+    /// Open a conversation, and mark its messages as read.
+    fn open_the_conversation(&mut self, peer: &str) {
+        self.message_peer = Some(peer.to_string());
+        self.message_service.open(peer);
     }
 
     /// Redial a call from the history — §5.1.
@@ -3385,6 +3565,7 @@ impl QSoftphoneApp {
         self.drain_registrations();
         self.drain_calls();
         self.drain_history();
+        self.drain_messages();
         self.drain_media();
         self.drain_actions();
         self.drain_picker();
@@ -3660,6 +3841,21 @@ impl QSoftphoneApp {
                     self.history
                         .query(&self.history_query, self.history_direction);
                 }
+                // The unread count is on the tab itself: a message that
+                // came in while the user was on another page has to say
+                // so where the user is looking.
+                let messages_label = if self.message_unread > 0 {
+                    format!("Messages ({})", self.message_unread)
+                } else {
+                    "Messages".to_string()
+                };
+                if ui
+                    .selectable_label(self.view == View::Messages, messages_label)
+                    .clicked()
+                {
+                    self.view = View::Messages;
+                    self.message_service.refresh();
+                }
                 if ui
                     .selectable_label(self.view == View::Account, "Account")
                     .clicked()
@@ -3689,6 +3885,7 @@ impl QSoftphoneApp {
             match self.view {
                 View::Call => self.draw_calls(ui),
                 View::History => self.draw_history(ui),
+                View::Messages => self.draw_messages(ui),
                 View::Account => self.draw_account(ui),
                 View::Settings => self.draw_settings(ui),
             }
@@ -4305,6 +4502,157 @@ impl QSoftphoneApp {
     /// happened and the SIP status code, and offers a redial (§5.1)
     /// **in the row itself** — the redial is the common case, and
     /// making the user expand a row to find it is a step too many.
+    /// The text messages — the conversations on the left, the one that
+    /// is open on the right.
+    ///
+    /// A conversation is a **number**: the messages are grouped by the
+    /// peer they are with, and the peer is what the user recognises.
+    /// The composer is at the bottom, and **Enter** sends.
+    fn draw_messages(&mut self, ui: &mut egui::Ui) {
+        // The conversations.
+        egui::Panel::left("conversations")
+            .resizable(true)
+            .default_size(210.0)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("CONVERSATIONS").strong().size(11.0));
+                ui.separator();
+                if self.message_conversations.is_empty() {
+                    ui.weak("No messages yet.");
+                    return;
+                }
+
+                // The rows are moved out, so that the click can be acted
+                // on after the borrow ends.
+                let conversations = std::mem::take(&mut self.message_conversations);
+                let mut picked: Option<String> = None;
+                for conversation in &conversations {
+                    let selected = self.message_peer.as_deref() == Some(conversation.peer.as_str());
+                    let name = if conversation.peer_name.is_empty() {
+                        conversation.peer.clone()
+                    } else {
+                        format!("{} ({})", conversation.peer_name, conversation.peer)
+                    };
+                    let label = if conversation.unread > 0 {
+                        format!("{name}  ({})", conversation.unread)
+                    } else {
+                        name
+                    };
+                    if ui.selectable_label(selected, label).clicked() {
+                        picked = Some(conversation.peer.clone());
+                    }
+                    ui.label(
+                        egui::RichText::new(&conversation.last_body)
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.separator();
+                }
+                self.message_conversations = conversations;
+
+                if let Some(peer) = picked {
+                    self.open_the_conversation(&peer);
+                }
+            });
+
+        // The open conversation — or the box a new one is written in.
+        let peer = self.message_peer.clone();
+        match peer {
+            Some(peer) => {
+                ui.horizontal(|ui| {
+                    if ui.button("← New").clicked() {
+                        self.message_peer = None;
+                        self.message_service.close();
+                    }
+                    let name = self
+                        .message_conversations
+                        .iter()
+                        .find(|c| c.peer == peer)
+                        .map(|c| {
+                            if c.peer_name.is_empty() {
+                                c.peer.clone()
+                            } else {
+                                format!("{} ({})", c.peer_name, c.peer)
+                            }
+                        })
+                        .unwrap_or_else(|| peer.clone());
+                    ui.label(egui::RichText::new(name).strong());
+                });
+                ui.separator();
+
+                // The messages, oldest first.
+                let clock = LocalTime::default();
+                let lines = std::mem::take(&mut self.message_lines);
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .max_height(ui.available_height() - 60.0)
+                    .show(ui, |ui| {
+                        if lines.is_empty() {
+                            ui.weak("No messages with this number yet.");
+                        }
+                        for message in &lines {
+                            let colour = if message.is_incoming() {
+                                egui::Color32::LIGHT_GRAY
+                            } else {
+                                egui::Color32::from_rgb(140, 190, 255)
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(clock.time(message.sent_at))
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                );
+                                ui.label(egui::RichText::new(&message.body).color(colour));
+                            });
+                        }
+                    });
+                self.message_lines = lines;
+
+                // The composer.
+                ui.separator();
+                let mut send = false;
+                ui.horizontal(|ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.message_text)
+                            .hint_text("Write a message…")
+                            .desired_width(ui.available_width() - 80.0),
+                    );
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Send").clicked() || (enter && response.has_focus()) {
+                        send = true;
+                    }
+                });
+                if send {
+                    self.send_the_message();
+                }
+            }
+            None => {
+                ui.weak("Write to a number to start a conversation.");
+                ui.separator();
+                let mut send = false;
+                ui.horizontal(|ui| {
+                    ui.label("To:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.message_to)
+                            .hint_text("number")
+                            .desired_width(120.0),
+                    );
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.message_text)
+                            .hint_text("Write a message…")
+                            .desired_width(ui.available_width() - 200.0),
+                    );
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Send").clicked() || (enter && response.has_focus()) {
+                        send = true;
+                    }
+                });
+                if send {
+                    self.send_the_message();
+                }
+            }
+        }
+    }
+
     /// Expanding a row shows the full URI, the cause and the exact
     /// timestamps.
     ///
@@ -7017,6 +7365,7 @@ mod tests {
     use super::*;
     use crate::callbar;
     use qsoftphone_core::model::call_event::CallEvent;
+    use qsoftphone_core::model::message::MessageDirection;
     use qsoftphone_core::storage::Db;
     use qsoftphone_core::storage::history::HistoryStore;
 
@@ -10080,6 +10429,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_messages_page_draws() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.view = View::Messages;
+        let output = frame(&mut app, &ctx);
+        assert!(!output.shapes.is_empty(), "the frame drew nothing");
+    }
+
+    #[tokio::test]
+    async fn the_messages_page_shows_the_conversation() {
+        // The conversations are on the left and the text of the open one
+        // on the right: a conversation the user cannot read is a
+        // conversation that is not there.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.message_conversations = vec![Conversation {
+            peer: "6666".to_string(),
+            peer_name: "Alice".to_string(),
+            last_body: "are you there?".to_string(),
+            last_at: 1_000,
+            unread: 1,
+        }];
+        app.message_lines = vec![TextMessage::incoming(
+            "acct-ui-1",
+            "6666",
+            "Alice",
+            "are you there?",
+            1_000,
+        )];
+        app.message_peer = Some("6666".to_string());
+        app.view = View::Messages;
+
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+
+        assert!(
+            text.contains("Alice"),
+            "the conversation is not on the screen:\n{text}"
+        );
+        assert!(
+            text.contains("are you there?"),
+            "the text of the message is not on the screen:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unread_count_is_on_the_messages_tab() {
+        // A message that came in while the user was on another page has
+        // to say so where the user is looking.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.message_unread = 2;
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("Messages (2)"),
+            "the unread count is not on the tab:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_that_came_in_is_stored_and_counted() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.take_a_message(
+            "acct-ui-1",
+            "6666",
+            "Alice",
+            "hello there",
+            MessageDirection::Incoming,
+        );
+
+        // The write happens on the runtime; the answer comes back on the
+        // channel and is drained at the top of the frame (§3).
+        let mut stored = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            frame(&mut app, &ctx);
+            if !app.message_conversations.is_empty() {
+                stored = true;
+                break;
+            }
+        }
+
+        assert!(stored, "the message was not stored");
+        assert_eq!(app.message_conversations[0].peer, "6666");
+        assert_eq!(app.message_unread, 1, "a message nobody opened is unread");
+        assert!(
+            app.status.contains("A message came in from 6666"),
+            "the status line must say it: {}",
+            app.status
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_that_did_not_go_out_says_so_and_keeps_the_text() {
+        // The user has to know the message failed, and has to be able to
+        // send it again: the text stays in the composer.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+
+        app.message_text = "hello there".to_string();
+        app.report_a_failed_message("6666", "the server answered 403");
+
+        assert!(
+            app.status.contains("did not go out"),
+            "the status line must say the message failed: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("403"),
+            "the status line must say why: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("6666"),
+            "the status line must say to whom: {}",
+            app.status
+        );
+        assert_eq!(
+            app.message_text, "hello there",
+            "a message that did not go out is not a message: the text has to stay"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_that_went_out_empties_the_composer() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+
+        app.message_text = "hello there".to_string();
+        app.take_a_message(
+            "acct-ui-1",
+            "6666",
+            "",
+            "hello there",
+            MessageDirection::Outgoing,
+        );
+
+        assert!(
+            app.message_text.is_empty(),
+            "the composer is emptied when the message goes out"
+        );
+        assert!(
+            app.status.contains("is on its way"),
+            "the status line must say it: {}",
+            app.status
+        );
+    }
+
+    #[tokio::test]
     async fn the_history_page_draws() {
         let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
         let ctx = egui::Context::default();
@@ -11416,7 +11918,13 @@ mod tests {
         let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
         let ctx = egui::Context::default();
 
-        for view in [View::Call, View::History, View::Account, View::Settings] {
+        for view in [
+            View::Call,
+            View::History,
+            View::Messages,
+            View::Account,
+            View::Settings,
+        ] {
             app.view = view;
             let output = frame(&mut app, &ctx);
             let text = screen_text(&output);

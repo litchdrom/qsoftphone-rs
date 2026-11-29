@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use qsoftphone_core::model::account::Account;
 use qsoftphone_core::model::call_event::CallEventType;
-use qsoftphone_sip::{CallBus, CallManager, RegistrationManager, SessionRegistry};
+use qsoftphone_sip::{CallBus, CallManager, MessageBus, RegistrationManager, SessionRegistry};
 use tokio::net::UdpSocket;
 
 /// The address the loopback registrar says it sees the client at.
@@ -1736,7 +1736,12 @@ fn stack(handle: tokio::runtime::Handle) -> Stack {
     let sessions = SessionRegistry::new();
     let (bus, receiver) = CallBus::new();
     Stack {
-        registrations: RegistrationManager::new(handle.clone(), sessions.clone(), bus.clone()),
+        registrations: RegistrationManager::new(
+            handle.clone(),
+            sessions.clone(),
+            bus.clone(),
+            MessageBus::new().0,
+        ),
         calls: CallManager::new(handle.clone(), sessions.clone(), bus, receiver),
         blf: qsoftphone_sip::BlfManager::new(sessions, handle),
     }

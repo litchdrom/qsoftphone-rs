@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use qsoftphone_core::model::account::Account;
-use qsoftphone_sip::{CallBus, RegistrationManager, RegistrationState, SessionRegistry};
+use qsoftphone_sip::{
+    CallBus, MessageBus, RegistrationManager, RegistrationState, SessionRegistry,
+};
 use tokio::net::UdpSocket;
 
 /// A writer that keeps what it is given.
@@ -106,6 +108,7 @@ async fn the_registration_task_logs_the_account_id() {
         tokio::runtime::Handle::current(),
         SessionRegistry::new(),
         CallBus::new().0,
+        MessageBus::new().0,
     );
     manager.start(&account, 0);
 

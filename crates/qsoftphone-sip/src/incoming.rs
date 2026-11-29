@@ -8,6 +8,7 @@
 //! |---|---|
 //! | `OPTIONS` | `200 OK`. The registrar's keepalive. |
 //! | `INVITE` (no To tag) | A new call: `180 Ringing` right away (§5.4), then the call layer takes over. |
+//! | `MESSAGE` (no To tag) | A text message: `200 OK`, and the text is published for the interface. |
 //! | anything with a To tag | An in-dialog request — the `BYE`, the DTMF `INFO`, a re-INVITE. It goes to the dialog it belongs to. |
 //! | anything else | `501 Not Implemented`. A status code beats a timeout. |
 //!
@@ -97,6 +98,7 @@ pub async fn serve(
     cancelled: CancellationToken,
     session: Arc<AccountSession>,
     calls: CallBus,
+    messages: crate::message::MessageBus,
 ) {
     loop {
         let transaction = tokio::select! {
@@ -120,6 +122,24 @@ pub async fn serve(
         if request.method == Method::Notify && is_blf_notify(&session, &request) {
             if let Err(e) = crate::blf::handle_notify(session.clone(), transaction).await {
                 warn!(error = %e, "the Busy Lamp Field state could not be read");
+            }
+            continue;
+        }
+
+        // A text message — the SIP `MESSAGE` method.
+        //
+        // It is checked **before** the in-dialog branch for the same
+        // reason the Busy Lamp Field's `NOTIFY` is: RFC 3428 lets a
+        // peer send a message inside a call's dialog as well as
+        // outside one, and a message that carries a To tag would
+        // otherwise be routed to the call layer, which has no dialog
+        // for it and would drop it without an answer.
+        if request.method == Method::Message {
+            if let Err(e) =
+                crate::message::handle_incoming_message(session.clone(), transaction, &messages)
+                    .await
+            {
+                warn!(error = %e, "the incoming message could not be read");
             }
             continue;
         }

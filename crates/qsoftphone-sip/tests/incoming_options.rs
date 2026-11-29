@@ -14,7 +14,7 @@ use std::time::Duration;
 use qsoftphone_core::model::account::Account;
 use qsoftphone_sip::endpoint::build_endpoint;
 use qsoftphone_sip::incoming::serve;
-use qsoftphone_sip::{AccountSession, CallBus, PublicAddress, SessionRegistry};
+use qsoftphone_sip::{AccountSession, CallBus, MessageBus, PublicAddress, SessionRegistry};
 use rsipstack::platform::CancellationToken;
 use rsipstack::sip::Transport;
 use rsipstack::transaction::Endpoint;
@@ -68,10 +68,11 @@ fn serve_incoming(endpoint: &Endpoint, token: &CancellationToken) {
         registry.auto_answer_handle(),
     );
     let (bus, _receiver) = CallBus::new();
+    let (messages, _message_events) = MessageBus::new();
 
     let token = token.clone();
     tokio::spawn(async move {
-        serve(incoming, token, session, bus).await;
+        serve(incoming, token, session, bus, messages).await;
     });
 }
 

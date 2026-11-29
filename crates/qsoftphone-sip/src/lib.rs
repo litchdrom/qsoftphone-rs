@@ -13,6 +13,7 @@
 //! * [`inspector`] — the message inspector: the digest patch, and the
 //!   public address the Contact has to name.
 //! * [`call`] — placing, answering and ending calls.
+//! * [`message`] — the text messages: the SIP `MESSAGE` method.
 //! * [`registrar`] — the REGISTER flow and the refresh loop.
 //! * [`sdp`] — the SDP placeholder and the DTMF encoding.
 //! * [`session`] — one account's endpoint and the dialogs on it.
@@ -30,6 +31,7 @@ pub mod digest;
 pub mod endpoint;
 pub mod incoming;
 pub mod inspector;
+pub mod message;
 pub mod registrar;
 pub mod sdp;
 pub mod session;
@@ -41,6 +43,7 @@ pub use call::{CallBus, CallError, CallManager, CallUpdate};
 pub use digest::DigestInterop;
 pub use endpoint::{USER_AGENT, build_endpoint, split_host_port};
 pub use inspector::{PublicAddress, SessionInspector};
+pub use message::{MessageBus, MessageError, MessageManager, MessageUpdate};
 pub use registrar::{RegistrationManager, RegistrationTask};
 pub use sdp::{answer_sdp, choose_format, dtmf_relay_body, offer_sdp, offered_formats};
 pub use session::{AccountSession, SessionRegistry};

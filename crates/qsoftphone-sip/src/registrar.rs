@@ -30,6 +30,7 @@ use qsoftphone_core::wake::Wake;
 use crate::call::{CallBus, credential_of};
 use crate::endpoint::{build_endpoint, parse_transport, split_host_port, transport_param};
 use crate::inspector::SessionInspector;
+use crate::message::MessageBus;
 use crate::session::{AccountSession, SessionRegistry};
 use crate::state::{RegistrationEvent, RegistrationState};
 
@@ -92,6 +93,11 @@ pub struct RegistrationManager {
     sessions: SessionRegistry,
     /// Where the incoming calls are reported.
     calls: CallBus,
+    /// Where the incoming text messages are reported.
+    ///
+    /// The registrar owns the endpoint the messages arrive on, so it is
+    /// the registrar that hands the bus to the incoming loop.
+    messages: MessageBus,
     /// The runtime the registration tasks run on.
     ///
     /// The UI thread is not inside the runtime, so tasks have to be
@@ -100,7 +106,12 @@ pub struct RegistrationManager {
 }
 
 impl RegistrationManager {
-    pub fn new(handle: tokio::runtime::Handle, sessions: SessionRegistry, calls: CallBus) -> Self {
+    pub fn new(
+        handle: tokio::runtime::Handle,
+        sessions: SessionRegistry,
+        calls: CallBus,
+        messages: MessageBus,
+    ) -> Self {
         let (sender, receiver) = unbounded_channel();
         Self {
             tasks: HashMap::new(),
@@ -108,6 +119,7 @@ impl RegistrationManager {
             receiver,
             sessions,
             calls,
+            messages,
             handle,
         }
     }
@@ -123,7 +135,10 @@ impl RegistrationManager {
         let child = token.clone();
         let sender = self.sender.clone();
         let sessions = self.sessions.clone();
-        let calls = self.calls.clone();
+        let buses = Buses {
+            calls: self.calls.clone(),
+            messages: self.messages.clone(),
+        };
         let account_id = account.id.clone();
         let account = account.clone();
 
@@ -133,7 +148,7 @@ impl RegistrationManager {
             // is made on the runtime thread — the UI thread does no
             // work beyond handing the task over (§3).
             let span = account_span(&account);
-            run_registration(account, port, sender, child, sessions, calls)
+            run_registration(account, port, sender, child, sessions, buses)
                 .instrument(span)
                 .await
         });
@@ -188,6 +203,18 @@ impl RegistrationManager {
     }
 }
 
+/// The two buses the registration task publishes on.
+///
+/// The calls and the text messages arrive on the same endpoint, and
+/// they are reported on two channels — one for each kind of event.
+#[derive(Clone)]
+struct Buses {
+    /// Where the incoming calls are reported.
+    calls: CallBus,
+    /// Where the incoming text messages are reported.
+    messages: MessageBus,
+}
+
 /// Report a state change, and wake the window.
 ///
 /// The registration is what the header of the window shows, so the
@@ -225,7 +252,7 @@ async fn run_registration(
     sender: UnboundedSender<RegistrationEvent>,
     token: CancellationToken,
     sessions: SessionRegistry,
-    calls: CallBus,
+    buses: Buses,
 ) {
     // The endpoint gets a token of its own. Cancelling the task token
     // would take the transport down with it, and the final
@@ -241,7 +268,7 @@ async fn run_registration(
         token,
         endpoint_token,
         sessions,
-        calls,
+        buses,
     )
     .await;
 }
@@ -253,13 +280,13 @@ async fn run_registration_inner(
     token: CancellationToken,
     endpoint_token: CancellationToken,
     sessions: SessionRegistry,
-    calls: CallBus,
+    buses: Buses,
 ) {
     let transport = parse_transport(&account.transport);
 
     // The handle that asks the window to be drawn again. It is the
     // same handle the call bus uses: one window, one wake.
-    let wake = calls.wake();
+    let wake = buses.calls.wake();
 
     // The inspector does two jobs: it patches the RFC 7616 algorithm
     // spelling, and it notes the public address the registrar reports
@@ -323,7 +350,8 @@ async fn run_registration_inner(
                 incoming,
                 endpoint_token.clone(),
                 session.clone(),
-                calls,
+                buses.calls,
+                buses.messages,
             ));
         }
         Err(e) => {

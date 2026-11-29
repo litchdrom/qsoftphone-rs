@@ -16,6 +16,7 @@ mod action;
 mod app;
 mod callbar;
 mod history;
+mod messages;
 mod picker;
 mod tray;
 

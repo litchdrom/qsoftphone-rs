@@ -13,7 +13,7 @@ use qsoftphone_core::config::AutoAnswerConfig;
 use qsoftphone_core::model::account::Account;
 use qsoftphone_sip::endpoint::build_endpoint;
 use qsoftphone_sip::incoming::serve;
-use qsoftphone_sip::{AccountSession, CallBus, PublicAddress, SessionRegistry};
+use qsoftphone_sip::{AccountSession, CallBus, MessageBus, PublicAddress, SessionRegistry};
 use rsipstack::platform::CancellationToken;
 use rsipstack::sip::Transport;
 use rsipstack::transaction::Endpoint;
@@ -113,10 +113,11 @@ async fn answering_endpoint(
         registry.auto_answer_handle(),
     );
     let (bus, _receiver) = CallBus::new();
+    let (messages, _message_events) = MessageBus::new();
 
     let serve_token = token.clone();
     tokio::spawn(async move {
-        serve(incoming, serve_token, session, bus).await;
+        serve(incoming, serve_token, session, bus, messages).await;
     });
 
     let port = endpoint
