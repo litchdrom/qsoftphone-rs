@@ -7359,7 +7359,13 @@ brings a C library into a build that has none, and §8 of the brief puts
 it out of scope; it is scheduled anyway, and the cost is written down
 here rather than found out in the middle of the milestone.
 
-### M7.1 — The forward, and the record of it
+### M7.1 — The forwarding rule
+
+**What was asked for:** an **unconditional forward**, or a forward after
+a **selected delay**, on **every call** of the account, with the delay
+**0** by default — and the setting is **per account**. So the softphone
+gets a *rule*, not a button: an account can say *everything that comes
+in goes to 200*, and it goes at once.
 
 **What the C++ has.** No forward at all. `src/ui/Dialer.qml` has a
 `transferPopup` — the blind and the attended transfer of a call that is
@@ -7369,18 +7375,32 @@ transfer should land in the same realm as the call they're already on".
 Nothing there forwards a call that is still **ringing**, and nothing
 there writes the forward down.
 
-**What this build already has.** The `302 Moved Temporarily` of M6.1:
-a button on the incoming-call screen that sends the caller somewhere
-else, with a `Contact` naming the target. The call is never answered
-and the **server** does the moving.
+**What this build already has.** The `302 Moved Temporarily` of M6.1: a
+button on the incoming-call screen that sends the caller somewhere else,
+with a `Contact` naming the target. The call is never answered and the
+**server** does the moving. What is missing is that nothing *triggers*
+it by itself, and that nothing **records** it.
 
-**What it does not have.** A record. `history_direction` turns every
-unanswered incoming call into **missed** unless the code is `603`, and
-a `302` is not a `603` — so a call that was forwarded away lands in
-the history as a call that was let ring, and the number it was sent
-to is thrown away. That is what M7.1 fixes.
+**The setting** — on the account editor, next to the account's own
+ringtone:
 
-**The row of a forwarded call:**
+| field | meaning |
+|---|---|
+| `forward_to` | the number the calls go to (empty = no forwarding) |
+| `forward_delay_sec` | how long the call rings before it is forwarded — **0** = at once |
+
+A delay of **0** is the unconditional case: the call is forwarded the
+moment it arrives and the user never hears it. A delay of **N** is the
+*no answer → forward* case: the call rings for the user for N seconds,
+the `180 Ringing` goes out as usual, and if nobody answers it the `302`
+follows when the time is up. The default is **0** — every call, at
+once.
+
+**The record** — the point of the feature. `history_direction` turns
+every unanswered incoming call into **missed** unless the code is `603`,
+and a `302` is not a `603` — so a call that was forwarded away lands in
+the history as a call that was let ring, and the number it was sent to
+is thrown away. The row of a forwarded call:
 
 | field | value | why |
 |---|---|---|
@@ -7394,61 +7414,46 @@ to is thrown away. That is what M7.1 fixes.
 
 The result is a badge of its own (amber), the legend gets a row, and
 the **missed-call count does not move**: a forwarded call is not a
-missed one, and the number that counts them has to be right.
+missed one, and the number that counts them has to be right. With a
+delay, the row's duration is the time the call rang before it went —
+the one number that says how long the rule waited.
 
-A call that was **transferred** — the REFER of M5 — says
-**Transferred** and carries the same column: where a call went is the
-same kind of fact whether it was forwarded or transferred.
+**The one-off forward stays.** The button on the incoming-call screen
+says **Forward** and forwards that one call now, with the same column
+and the same badge. The rule is what is new.
 
-**Redial does not move.** §5.1 is unchanged: the redial target is the
-resolved dialled number, and for an incoming call that is the caller.
-The forward's target is in the row's details, and — from M7.2 — in a
-row of its own that redials to it.
+**The work.** Core — the two fields and where the account keeps them
+(the account has a policy block already), the `forwarded_to` column and
+its migration, the `Forwarded` result, the two classification rules.
+SIP — the `302` is built and tested; what is new is that the app
+**calls** it by itself when the rule and the delay say so. App — the
+two fields on the account editor, the badge, the legend, the details,
+the missed count. Tests — a `302` is *Forwarded* and not *Missed*, the
+column round-trips, the old rows survive the migration, an account with
+a rule forwards every call, a delay of 0 forwards at once and a delay
+of N forwards after N seconds.
 
-**The UI.** The button on the incoming-call screen says **Forward**. It
-says *Redirect* today, and the RFC's word for a `302` is *redirect*;
-the PBX's word for what the user does is *forward*, and that is the
-word that was asked for. The same popup takes the number, as it does
-today.
-
-**The work.** Core — the `forwarded_to` column and its migration, the
-`Forwarded` result, the two classification rules. SIP — nothing new;
-the `302` is built and tested. App — the button, the badge, the
-legend, the details, the missed count. Tests — a `302` is *Forwarded*
-and not *Missed*, the column round-trips, the old rows survive the
-migration, the popup forwards and the history says so.
-
-### M7.2 — The forward the app makes
-
-The `302` puts the customer through because the **PBX** moves the
-call. The other way round is for the **app** to make the call: the app
-dials the target itself, on the same account, and the target's phone
-rings. The history then has a row of its own — an **outgoing** call to
-the target, with its own duration, its own code and its own result —
-and the incoming row says where it went.
-
-The honest part: **the customer is not connected to the target by
-this alone.** The app would have two legs and no bridge; the PBX has
-to join them, or the app has to bridge them itself (two RTP streams
-and a mixer — that is the backlog item, not this milestone). What
-M7.2 gives is a call the app made and a record of it: the agent says
-*you are being transferred to 200*, and the history shows the call to
-200.
-
-The mechanics are the outgoing path that already exists: a new
-INVITE, the same account, and a target URI built the way the C++
-builds it — the bare number with the **account's own registrar** as the
-host (`sip:200@193.178.169.164`), so the forward lands in the realm the
-call came in on. The caller's name goes on as the display name, so the
-target sees who is calling. The realm for the digest is that
-account's realm.
-
-### M7.3 — The video session
+### M7.2 — The video session
 
 **The brief puts video out of scope.** §8: "Video calling". The user
 asked for it, so it is scheduled — but the cost is real, and it is
 written down here rather than found out in the middle of the
 milestone.
+
+**The server will not carry it.** A video offer is answered **501 Not
+Implemented**. That was measured on the user's own server, not by this
+build — there is no video in it yet — and it decides two things:
+
+* **A `501` to an offer that carries video must not lose the call.** The
+  app's own answer to a video offer is an audio-only one: the video
+  m-line is dropped and the audio stays up (§5.4's ordering, and the
+  machinery of M6.27 — the status line says what the server said).
+* **The video is proved without the server.** The loopback peer — the
+  hand-written one that proves the calls in
+  `crates/qsoftphone-sip/tests/loopback_call.rs` — answers with a video
+  stream of its own; the frames go both ways over a real UDP socket and
+  the picture appears. A feature proved only against a loopback is
+  labelled as such, here and in the milestone's own notes.
 
 **What the tree already has.** `rtc-rtp 0.21.1` ships both halves of
 the RTP layer for **VP8, VP9, H264 and H265**: a `Payloader` for each
@@ -7461,7 +7466,14 @@ the tree can **make** a frame.
 VP8, VP9 or H264 encoder, and none that is both maintained and
 dependency-light.
 
-**What M7.3 builds** — the plumbing, with no codec yet:
+**The main settings.** The codec list on the **main** settings page
+grows a video half — the video codecs the softphone offers, in the
+order it offers them, beside the audio ones — and the **video source**
+joins the **microphone** and the **speaker** in the same section: the
+camera the picture comes from. The list of cameras is read on the
+runtime, as the audio devices are.
+
+**What M7.2 builds** — the plumbing, with no codec yet:
 
 * The **SDP** gains a second media line, `m=video <port> RTP/AVP <pt>`,
   in the offer and in the answer. `qsoftphone-sip/src/sdp.rs` writes
@@ -7473,24 +7485,12 @@ dependency-light.
   one audio session — one socket, one sender, one jitter buffer — so
   the video is a second socket, a second port and a second sender, and
   the SDP names both ports.
-* The **camera** is picked on the settings page, next to the
-  microphone and the speaker; the list is read on the runtime, as the
-  audio devices are.
 * The **video panel** in the call page: the remote picture as an egui
   texture, and the local one as a small picture-in-picture. The frames
   are decoded off the interface thread and arrive over a channel, as
   the audio level does (§3, §6).
 
-**What it proves:** the offer and the answer carry a video stream and
-the PBX answers with one. Asterisk carries video **pass-through
-only** — it never transcodes — and **H264 is not enabled by default**:
-the endpoint needs `allow = !all,ulaw,alaw,opus,h264` and
-`max_video_streams = 1` in `pjsip.conf`, and the `codec_h264` module
-has to be loaded. That is the user's side of the milestone, and until
-it is done the app offers video to a PBX that will not answer with
-any.
-
-### M7.4 — The first video codec: H264
+### M7.3 — The first video codec: H264
 
 **The codec:** `openh264` 0.9.10 — the Rust wrapper (BSD-2) over
 Cisco's `openh264-sys2`, whose `source` feature compiles Cisco's own C
@@ -7510,11 +7510,11 @@ H.264 **patent** — free for open-source and personal use, and a
 royalty on a binary handed to third parties. For a personal softphone
 that is not a problem; for a product it is.
 
-**Why H264 first:** it is the codec the PBX and the desk phones
+**Why H264 first:** it is the codec the desk phones and the servers
 already know, and `openh264` is the only one of the four with a clean
 Rust wrapper, a vendored source and the same MSRV as this tree (1.85).
 
-### M7.5 — The second video codec: VP8 and VP9
+### M7.4 — The second video codec: VP8 and VP9
 
 **The problem:** there is no clean Rust binding for libvpx.
 `env-libvpx-sys` 5.1.3 (MPL-2.0) links the **system** libvpx, which
@@ -7537,43 +7537,48 @@ library.
 **The order inside the milestone:** receive VP8 and VP9 first (the
 decoders are free), and only then the encoders.
 
-### H265 — and why it is not scheduled
+### H265 — deferred, not dropped
 
 **x265 is GPL-2.0-or-later** (a commercial licence is on offer from
 MulticoreWare). Linking it would make this whole application GPL, and
 this application is not GPL. Decoding only would be `libde265`
 (LGPL-2.1), but there is nothing to decode.
 
-**And the PBX has no H265.** Asterisk's video formats are JPEG,
-H.261, H.263, H.263+, **H.264**, **VP8** and **VP9** — there is no
-H265 in it at all, and RFC 7798's payload would have no peer. So H265
-is not scheduled: the licence is the first reason and the empty other
-end of the call is the second.
+**And there is no H265 on the other end.** Asterisk's video formats are
+JPEG, H.261, H.263, H.263+, **H.264**, **VP8** and **VP9** — there is
+no H265 in it at all, and RFC 7798's payload would have no peer.
+
+So H265 is **deferred**, not refused: it is on the
+[backlog](#backlog--low-priority) with the two reasons it is not here,
+and it comes back when there is a reason to pay for them — a GPL
+decision, and a peer that speaks it.
 
 ### The dependency cost: nothing, three packages, and a whole library
 
 The Windows tree is **324** package names today and the lock file is
-**600** entries. M7.1 and M7.2 cost **nothing** — the `302` is built
-and the history column is a column. M7.3 costs **nothing** at the RTP
-layer, because the four codecs are already in `rtc-rtp`; the camera
-is either the `windows` crate that is **already** in the tree (Media
-Foundation behind a feature, **no new package at all**) or `nokhwa`
-(Apache-2.0, cross-platform), which brings its own core and its own
-per-platform bindings — counted when that milestone starts. M7.4
-costs **three** packages and Cisco's C source. M7.5 costs **two** more
-packages and the whole of FFmpeg.
+**600** entries. M7.1 costs **nothing** — the `302` is built, the
+history column is a column, and the account has a place to keep two
+more fields. M7.2 costs **nothing** at the RTP layer, because the four
+codecs are already in `rtc-rtp`; the camera is either the `windows`
+crate that is **already** in the tree (Media Foundation behind a
+feature, **no new package at all**) or `nokhwa` (Apache-2.0,
+cross-platform), which brings its own core and its own per-platform
+bindings — counted when that milestone starts. M7.3 costs **three**
+packages and Cisco's C source. M7.4 costs **two** more packages and the
+whole of FFmpeg.
 
 ### What is *not* in M7
 
-* **A forwarding rule that fires by itself** — unconditional, or on
-  busy and on no answer. It is on the
-  [backlog](#backlog--low-priority): the customer has to be
-  *connected* to the target, which means a bridge — two RTP streams
-  and a mixer — and that is media work, not signalling work.
+* **Forwarding on busy**, and forwarding a call that was answered. The
+  rule is unconditional or delayed; the busy case needs the app to
+  know the line is busy, and the other leg to be joined — a bridge,
+  two RTP streams and a mixer.
 * **The screen share**, and the recording of a video call.
 * **H265**, for the two reasons above.
 * **A picture in the call bar** — the bar says who is calling; a
   picture in it is another thing.
+
+---
 
 ---
 
@@ -7659,11 +7664,10 @@ Taken from the brief, recorded here so they are not re-litigated:
 | **M6.34** | The **text messages**: the SIP `MESSAGE` of RFC 3428 in and out — a **Messages** page with the conversations, the open conversation, the composer and the unread count, the requests built by hand with the digest retry, the `200 OK` answered before the text is read, and a message that did not go out **said so** on the status line with the text left in the composer | **done** |
 | **M6.35** | The **message summary**: the SIP SIMPLE half — the `message-summary` subscription of RFC 3428 with the `simple-message-summary` document read by hand, the `Messages-Waiting` header of RFC 3840 on the `REGISTER` answer, and a **messages are waiting** indicator in the panel and on the Messages page | **done** |
 | M6 | Settings & polish: accounts UI, transport selection, SIP domain, outbound proxy, ringtone, the feature codes of §5.9 | the ringtone is done in M6.1 and M6.2 |
-| **M7.1** | The **forward**, and the record of it: the `302` on the ringing call is a **Forward**, the history row says **Forwarded** (not *Missed*) and names the target — and a call that was transferred says **Transferred** | **planned** |
-| **M7.2** | The **forward the app makes**: the app dials the target itself, the target gets a row of its own, and the incoming row says where it went | **planned** |
-| **M7.3** | The **video session**: the `m=video` line in the offer and the answer, the second RTP stream on the call, the camera picker, and the video panel in the call page | **planned** |
-| **M7.4** | The first video codec: **H264** through `openh264` — the picture encoded, sent, received and decoded, against the real PBX | **planned** |
-| **M7.5** | The second video codec: **VP8** and **VP9**, and what a bundled FFmpeg costs | **planned** |
+| **M7.1** | The **forwarding rule**: per account, a target and a delay (**0** = at once), every call on that account is forwarded with the `302`, and the history row says **Forwarded** and names the target — the one-off **Forward** button records the same way | **planned** |
+| **M7.2** | The **video session**: the `m=video` line in the offer and the answer, the second RTP stream on the call, the **video codecs** and the **video source** in the main settings, and the video panel in the call page — proved against the loopback peer, because the server answers **501** | **planned** |
+| **M7.3** | The first video codec: **H264** through `openh264` — the picture encoded, sent, received and decoded | **planned** |
+| **M7.4** | The second video codec: **VP8** and **VP9**, and what a bundled FFmpeg costs | **planned** |
 
 One milestone at a time; M3 does not start before M2 works end to end.
 
@@ -7684,9 +7688,9 @@ none of them is lost and none of them disturbs the order above.
 | **NAT traversal for the media plane** | M5 | The signalling side already does what it can: the public `Contact` is learned from the `received`/`rport` the registrar echoes (RFC 3581), the binding is refreshed before it expires, and Asterisk's OPTIONS keepalive is answered. M4 bound a **real** port and the SDP names it — but it is the **local** port, and a NAT that rewrites it will break the call. At the very least the SDP has to carry the NAT-mapped port and the stack has to accept the symmetric RTP a NAT sends back from a different source port; beyond that, `rtc` 0.21.1 already ships `ice`, `stun` and `turn` as unconditional dependencies, so full ICE with host/srflx/relay candidates is available without adding a crate. |
 | **Configurable, playable ring tone for incoming calls, in the main settings** | **done in M6.1, M6.2 and M6.4** | The settings page has a **RINGTONE** section: the WAV file, a preview button and two levels. The player is in the media crate (`SoundPlayer`) — the C++ reference is `RingtonePlayer`. The built-in tone is generated rather than shipped as a binary. **M6.2** made the file **per account**: the account editor has one too, and the account's own file is used for its calls. **M6.4** added the **Browse…** dialog and the **Reset** button to both, so the file is picked rather than typed — the C++'s own `FileDialog`, with its WAV filter. |
 | **A generated ring tone when a call is ringing and there is no media** | **done in M6.1** | A **synthesised** tone, not a file: it starts on a `180 Ringing` that carries no SDP, so an outgoing call still rings audibly. The C++ reference is `RingbackPlayer`. |
-| **A forwarding rule that fires by itself** | M7 | Unconditional forwarding, or on busy and on no answer, per account. The `302` of M7.1 is a person pressing a button; a rule has to fire by itself — and the customer has to be *connected* to the target, which means the app bridges the two legs: two RTP streams and a mixer, for the audio as well as the video. That is media work, not signalling work. |
-| **A bridge in the app** | M7 | Two legs and one conversation: the incoming call's audio and the outgoing call's audio mixed into both. It is what an app-side forward needs to be more than a consultation, and it is what a video call with two pictures needs as well. |
-| **H265** | **not scheduled** | `x265` is GPL-2.0-or-later, and linking it makes this application GPL; decoding alone would be `libde265` (LGPL-2.1). And there is no H265 on the other end: Asterisk's video formats are JPEG, H.261, H.263, H.263+, H.264, VP8 and VP9. |
+| **Forwarding on busy, and forwarding an answered call** | M7 | The rule of M7.1 is unconditional or delayed. The busy case needs the app to know the line is busy, and the other leg to be *joined* — two RTP streams and a mixer. That is media work, not signalling work. |
+| **A bridge in the app** | M7 | Two legs and one conversation: the incoming call's audio and the outgoing call's audio mixed into both. It is what a forwarded call that is answered needs, and it is what a video call with two pictures needs as well. |
+| **H265** | **deferred** | Not refused — put aside for now. `x265` is GPL-2.0-or-later, and linking it makes this application GPL; decoding alone would be `libde265` (LGPL-2.1). And there is no H265 on the other end: Asterisk's video formats are JPEG, H.261, H.263, H.263+, H.264, VP8 and VP9. It comes back when there is a reason to pay for the licence and a peer that speaks it. |
 
 **Why NAT traversal is on this list and not in M2.** In M2 the SDP named
 port 4000, and nothing bound it. Against the real Asterisk the call
@@ -8392,10 +8396,11 @@ player lands.
 
 **Not verified:**
 
-* **The forward's record and the video are not built.** They are scheduled in
-  [M7](#m7--the-forward-and-the-video) — the forward and its history row, the
-  video session, the codecs and what each of them costs — and none of it is in
-  this build yet.
+* **The forwarding rule and the video are not built.** They are scheduled in
+  [M7](#m7--the-forward-and-the-video) — the per-account rule and its history
+  row, the video session, the codecs and what each of them costs — and none of
+  it is in this build yet. The **501** on a video offer was measured on the
+  user's own server, not by this build: there is no video in it to measure.
 
 * **A message the PBX sends to the app has not been seen arriving.** The
   app's own direction is proved both ways: the outgoing `MESSAGE` reaches
