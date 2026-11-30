@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 
 use eframe::egui;
 use qsoftphone_core::config::{AppConfig, AutoAnswerConfig};
@@ -34,7 +35,7 @@ use qsoftphone_core::storage::{AccountStore, Db};
 use qsoftphone_core::wake::Wake;
 use qsoftphone_media::{Codec, DeviceInfo};
 use qsoftphone_sip::{
-    CallBus, CallManager, RegistrationManager, RegistrationState, SessionRegistry,
+    CallBus, CallManager, ForwardRule, RegistrationManager, RegistrationState, SessionRegistry,
 };
 
 use crate::action::{self, ActionReport};
@@ -64,6 +65,14 @@ pub struct QSoftphoneApp {
     /// The Busy Lamp Field: the lamps that say whether the extensions
     /// this account watches are free, busy or ringing.
     blf: qsoftphone_sip::BlfManager,
+    /// The sessions, by account id.
+    ///
+    /// The registry the registrar and the call layer share. The app
+    /// keeps a handle on it so that a setting which has to reach the
+    /// **live** session — the forwarding rule — can be pushed into it
+    /// the moment the user presses Save, instead of waiting for the
+    /// next registration.
+    sessions: SessionRegistry,
     /// The tray icon, when the system has one.
     ///
     /// It is `None` when the icon could not be made — and then the
@@ -410,12 +419,25 @@ struct CallView {
     caller_id: String,
     /// The number the remote party actually dialled.
     dialed_number: String,
+    /// Where the call was sent, when it was forwarded.
+    ///
+    /// The number the call went to — the one the user pressed **Forward**
+    /// on, or the one the account's rule sends it to. Empty = the call
+    /// was not forwarded.
+    forwarded_to: String,
     /// `initiating`, `ringing`, `connected`, `ended`.
     state: String,
     /// The last DTMF digit that arrived.
     digit: String,
     /// Whether the call is over.
     ended: bool,
+    /// Whether the call is already in the history.
+    ///
+    /// A call is recorded **once**: the row is the call's, and a call
+    /// that is forwarded ends twice — the `302` ends it here, and the
+    /// dialog may end later as well. The second end must not write a
+    /// second row.
+    recorded: bool,
     /// When the call started, epoch milliseconds.
     started_at: i64,
     /// When it ended, epoch milliseconds.
@@ -540,7 +562,11 @@ enum HistoryAction {
     /// Expand or collapse a row.
     Toggle(i64),
     /// Redial a call.
-    Redial(CallRecord),
+    ///
+    /// The record is boxed: it is a wide struct, and an enum that
+    /// carries it whole makes every action as wide as the widest
+    /// variant.
+    Redial(Box<CallRecord>),
 }
 
 /// The account form.
@@ -575,6 +601,14 @@ struct Draft {
     ///
     /// Empty = the pickup is off.
     blf_pickup_prefix: String,
+    /// The number this account's calls are forwarded to.
+    ///
+    /// Empty = the calls are not forwarded.
+    forward_to: String,
+    /// How long a call rings before it is forwarded, in seconds.
+    ///
+    /// "0" = at once: the call is forwarded the moment it arrives.
+    forward_delay_sec: String,
     /// The status the account shows: the id of a status.
     ///
     /// The statuses themselves are the user's and live in the settings
@@ -603,6 +637,8 @@ impl Draft {
         account.custom_headers = Self::clean_headers(&self.custom_headers);
         account.blf_extensions = Self::clean_entries(&self.blf_extensions);
         account.blf_pickup_prefix = self.blf_pickup_prefix.trim().to_string();
+        account.forward_to = self.forward_to.trim().to_string();
+        account.forward_delay_sec = self.forward_delay_sec.trim().parse().unwrap_or(0);
         account.status = self.status.trim().to_string();
         account
     }
@@ -623,6 +659,8 @@ impl Draft {
             custom_headers: account.custom_headers.clone(),
             blf_extensions: account.blf_extensions.clone(),
             blf_pickup_prefix: account.blf_pickup_prefix.clone(),
+            forward_to: account.forward_to.clone(),
+            forward_delay_sec: account.forward_delay_sec.to_string(),
             status: account.status.clone(),
         }
     }
@@ -729,6 +767,7 @@ impl QSoftphoneApp {
             ),
             calls,
             blf,
+            sessions: sessions.clone(),
             tray: None,
             hidden: false,
             call_bar: CallBar::new(wake.clone()),
@@ -1257,6 +1296,23 @@ impl QSoftphoneApp {
             let account_id = update.account_id.clone();
 
             let is_new = !self.call_views.contains_key(&call_id);
+
+            // The account's forwarding rule.
+            //
+            // An account can say that everything that comes in goes
+            // somewhere else. A rule that forwards **at once** is the
+            // case the app has to know about: the call is on its way
+            // to the target before the user hears it, and a ringtone
+            // for a call that is gone is a lie.
+            //
+            // The rule is read **before** the call's row is borrowed:
+            // reading it borrows the app, and the row is a borrow of
+            // the app's own map.
+            let rule = self.forward_rule_of(&account_id);
+            let forwarded_at_once = rule
+                .as_ref()
+                .is_some_and(|rule| rule.is_on() && rule.delay.is_zero());
+
             let view = self
                 .call_views
                 .entry(call_id.clone())
@@ -1272,7 +1328,7 @@ impl QSoftphoneApp {
             // What the sound does is decided before the call's row is
             // borrowed: the player belongs to the app, not to the row.
             let sound = match event.event_type {
-                CallEventType::IncomingCall => Some(SoundAction::Ringtone),
+                CallEventType::IncomingCall if !forwarded_at_once => Some(SoundAction::Ringtone),
                 CallEventType::OutgoingCallRinging if !event.has_early_media => {
                     Some(SoundAction::Ringback)
                 }
@@ -1311,6 +1367,20 @@ impl QSoftphoneApp {
                     // the user-part of it.
                     view.peer_uri = event.caller.clone();
                     view.peer = sip_uri_user_part(&event.caller);
+                    // A rule that forwards **at once** keeps the call
+                    // off the screen: it is already on its way to the
+                    // target, and a modal for a call that is gone is a
+                    // modal the user cannot dismiss.
+                    //
+                    // The call is still a call, and it is still in the
+                    // history — the row says **Forwarded** and names the
+                    // number it went to.
+                    if forwarded_at_once {
+                        if let Some(rule) = rule.as_ref() {
+                            view.state = "forwarded".to_string();
+                            view.forwarded_to = rule.number().to_string();
+                        }
+                    }
                     // A call is coming in: show the call page, not the
                     // account settings.
                     self.view = View::Call;
@@ -1380,10 +1450,28 @@ impl QSoftphoneApp {
                 CallEventType::CallEnded => {
                     view.ended = true;
                     view.ended_at = now_ms();
+                    // Where the call went.
+                    //
+                    // A `302 Moved Temporarily` is the rule sending the
+                    // call on: the target is the account's, and the row
+                    // has to name it. The one-off **Forward** button
+                    // has already put its own target here.
+                    if view.forwarded_to.is_empty() && view.sip_code == 302 {
+                        if let Some(rule) = rule.as_ref() {
+                            view.forwarded_to = rule.number().to_string();
+                        }
+                    }
                     // The call is over: it belongs in the history
                     // (§5.3).
-                    if let Some(record) = Self::history_record(view) {
-                        self.history.record(record);
+                    //
+                    // Once. A forwarded call ends twice — the `302` ends
+                    // it here, and the dialog may end later as well — and
+                    // the row is the call's, not the end's.
+                    if !view.recorded {
+                        view.recorded = true;
+                        if let Some(record) = Self::history_record(view) {
+                            self.history.record(record);
+                        }
                     }
                     // The status line says **what the server said**.
                     //
@@ -1573,8 +1661,24 @@ impl QSoftphoneApp {
                 view.answered,
             ),
         };
+        // Where the call went, when it was forwarded.
+        //
+        // The target is the fact the row is missing without it: a call
+        // that was sent to 200 and a call that was let ring look the
+        // same otherwise, and they are not the same thing.
+        record.forwarded_to = view.forwarded_to.clone();
         // An incoming call that was never answered is a missed call.
-        record.direction = history_direction(record.direction, record.answered, record.sip_code);
+        //
+        // A **forwarded** call is not one: the customer was sent
+        // somewhere else on purpose, and a call that was let ring is a
+        // different thing.
+        let forwarded = !record.forwarded_to.is_empty();
+        record.direction = history_direction(
+            record.direction,
+            record.answered,
+            record.sip_code,
+            forwarded,
+        );
         Some(record)
     }
 
@@ -2148,6 +2252,43 @@ impl QSoftphoneApp {
         })
     }
 
+    /// The forwarding rule of an account, if it has one.
+    ///
+    /// The rule is read from the account — the same place the editor
+    /// writes it — and it is pushed into the live session when the
+    /// account is saved. What the account says and what the session
+    /// does are the same thing, because the push is what happens on
+    /// **Save**.
+    fn forward_rule_of(&self, account_id: &str) -> Option<ForwardRule> {
+        let account = self
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)?;
+        let rule = ForwardRule::of(
+            &account.forward_to,
+            Duration::from_secs(u64::from(account.forward_delay_sec)),
+        );
+        rule.is_on().then_some(rule)
+    }
+
+    /// Put an account's forwarding rule into its live session.
+    ///
+    /// The session is what answers the call, so the rule has to be
+    /// there — and it has to be there **now**, not at the next
+    /// registration: the user pressed Save.
+    fn push_forward_rule(&self, account: &Account) {
+        let Some(session) = self.sessions.get(&account.id) else {
+            // The account is not registered: there is no session to
+            // put the rule in, and the session that is made when it
+            // registers reads the rule from the account itself.
+            return;
+        };
+        session.set_forward(ForwardRule::of(
+            &account.forward_to,
+            Duration::from_secs(u64::from(account.forward_delay_sec)),
+        ));
+    }
+
     /// Set an account's status, and do what the status means.
     ///
     /// The status is the **id** of one of the user's statuses, and the
@@ -2573,6 +2714,10 @@ impl QSoftphoneApp {
                 if self.registration_state(&stored.id).is_registered() {
                     self.sync_blf(&stored.id);
                 }
+                // And so does the forwarding rule: it is the rule of a
+                // live account that has to change now, not at the next
+                // registration.
+                self.push_forward_rule(&saved);
             }
             Err(e) => self.status = format!("Could not save the account: {e}"),
         }
@@ -2685,19 +2830,25 @@ impl QSoftphoneApp {
             .redirect(&call.account_id, &call.call_id, &target)
         {
             Ok(()) => {
-                self.status = format!("Redirected to {target}.");
+                self.status = format!("Forwarded to {target}.");
                 self.redirect.open = false;
                 self.redirect.target.clear();
                 // The call is over as far as this app is concerned: the
                 // caller has been sent somewhere else, and nobody is
-                // going to answer this one. The `302` is the final
-                // response, so the dialog ends on its own.
+                // going to answer this one. The call layer says so as
+                // well — the `302` ends the call here, because a moved
+                // call is not a call that is hung up, and the peer will
+                // not say so.
+                //
+                // The target goes into the row: a call that was
+                // forwarded and a call that was let ring look the same
+                // otherwise, and they are not the same thing.
                 if let Some(view) = self.call_views.get_mut(&call.call_id) {
-                    view.ended = true;
-                    view.state = "redirected".to_string();
+                    view.state = "forwarded".to_string();
+                    view.forwarded_to = target.clone();
                 }
             }
-            Err(e) => self.status = format!("Could not redirect the call: {e}"),
+            Err(e) => self.status = format!("Could not forward the call: {e}"),
         }
     }
 
@@ -3983,18 +4134,24 @@ impl QSoftphoneApp {
                     if ui.button("Decline").clicked() {
                         self.decline_call();
                     }
-                    // The button is called "Redirect" and not
-                    // "Transfer" because it is a `302 Moved
-                    // Temporarily` — a redirect — and because the call
-                    // page already has a button called "Transfer" that
-                    // does something else. Two buttons with the same
-                    // name and different meanings are a trap.
-                    if ui.button("Redirect").clicked() {
+                    // The button is called "Forward" and not
+                    // "Transfer" because the call page already has a
+                    // button called "Transfer" that does something
+                    // else — a transfer hands the call to a third
+                    // party, and this sends the caller somewhere else.
+                    // Two buttons with the same name and different
+                    // meanings are a trap.
+                    //
+                    // The RFC's word for the mechanism is *redirect*: it
+                    // is a `302 Moved Temporarily`. The PBX's word for
+                    // what the user does is *forward*, and that is the
+                    // word the user asked for.
+                    if ui.button("Forward").clicked() {
                         self.redirect.open = true;
                     }
                 });
 
-                // The redirect: where the call should go instead.
+                // The forward: where the call should go instead.
                 //
                 // A `302 Moved Temporarily` — the caller is told to try
                 // somewhere else, and the call is never answered. It is
@@ -4004,10 +4161,10 @@ impl QSoftphoneApp {
                 if self.redirect.open {
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label("Redirect to");
+                    ui.label("Forward to");
                     ui.text_edit_singleline(&mut self.redirect.target);
                     ui.horizontal(|ui| {
-                        if ui.button("Redirect").clicked() {
+                        if ui.button("Forward").clicked() {
                             self.redirect_call(&call);
                         }
                         if ui.button("Cancel").clicked() {
@@ -4795,6 +4952,7 @@ impl QSoftphoneApp {
             for result in [
                 CallResult::Completed,
                 CallResult::Missed,
+                CallResult::Forwarded,
                 CallResult::Busy,
                 CallResult::NoAnswer,
                 CallResult::Rejected,
@@ -4923,6 +5081,7 @@ impl QSoftphoneApp {
                     record.duration_sec,
                     record.answered,
                     &record.hangup_cause,
+                    !record.forwarded_to.is_empty(),
                 );
 
                 // The number — never the full URI; that is what the
@@ -5070,7 +5229,7 @@ impl QSoftphoneApp {
                 table_cell(ui, rect, |ui| {
                     ui.horizontal(|ui| {
                         if ui.small_button("Redial").clicked() {
-                            action = Some(HistoryAction::Redial(record.clone()));
+                            action = Some(HistoryAction::Redial(Box::new(record.clone())));
                         }
                         if ui
                             .small_button(if expanded { "Hide" } else { "Details" })
@@ -5118,6 +5277,15 @@ impl QSoftphoneApp {
                             ui.label(
                                 egui::RichText::new(format!("Dialled: {}", record.dialed_number))
                                     .small(),
+                            );
+                        }
+                        if !record.forwarded_to.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Forwarded to: {}",
+                                    record.forwarded_to
+                                ))
+                                .small(),
                             );
                         }
                         if !record.account_id.is_empty() {
@@ -5514,6 +5682,11 @@ impl QSoftphoneApp {
         .id_salt(("watched_extensions", &account.id))
         .show(ui, |ui| self.draw_watched_extensions(ui, account));
 
+        ui.separator();
+        egui::CollapsingHeader::new(egui::RichText::new("FORWARDING").strong().size(11.0))
+            .id_salt(("forwarding", &account.id))
+            .show(ui, |ui| self.draw_forwarding(ui, account));
+
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
                 self.save_account(&account.id);
@@ -5909,6 +6082,46 @@ impl QSoftphoneApp {
             "When one of these extensions is ringing, press it in the panel and the app dials \
              the prefix and the extension — **104 — and the call comes here. Leave the prefix \
              empty to turn the pickup off.",
+        );
+    }
+
+    /// Where this account's calls go.
+    ///
+    /// The rule is the account's own, and it is a block of its own: it
+    /// is two fields that say one thing — every call that comes in goes
+    /// here — and a rule the user cannot find is a rule that is never
+    /// set.
+    ///
+    /// The delay is the time the call rings for the user before it is
+    /// sent on. **Zero** is the unconditional case: the call is
+    /// forwarded the moment it arrives, and the user never hears it.
+    fn draw_forwarding(&mut self, ui: &mut egui::Ui, account: &Account) {
+        ui.weak(
+            "Every call that comes in on this account is sent to the number below — at once, \
+             or after it has rung for a while.",
+        );
+
+        let draft = self.draft_of(account);
+        ui.horizontal(|ui| {
+            ui.label("Forward to:");
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.forward_to)
+                    .id_source((("forward_to",), &account.id))
+                    .desired_width(130.0)
+                    .hint_text("200"),
+            );
+            ui.label("after");
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.forward_delay_sec)
+                    .id_source((("forward_delay",), &account.id))
+                    .desired_width(50.0)
+                    .hint_text("0"),
+            );
+            ui.weak("seconds");
+        });
+        ui.weak(
+            "Zero seconds forwards the call the moment it arrives. Leave the number empty to \
+             turn the forwarding off. The call is recorded in the history as **Forwarded**.",
         );
     }
 
@@ -13831,7 +14044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_incoming_call_can_be_redirected() {
+    async fn the_incoming_call_can_be_forwarded() {
         // A call that is still ringing can be sent somewhere else: a
         // `302 Moved Temporarily`, and the call is never answered.
         let (mut app, bus) = build_app(tokio::runtime::Handle::current());
@@ -13848,18 +14061,228 @@ mod tests {
         let output = frame(&mut app, &ctx);
         let text = screen_text(&output);
         assert!(
-            text.contains("Redirect"),
-            "the incoming call has no redirect button:\n{text}"
+            text.contains("Forward"),
+            "the incoming call has no forward button:\n{text}"
         );
 
         // The button opens the target field.
-        let redirect = button_at(&output, "Redirect").expect("the redirect button is not there");
-        click_at(&mut app, &ctx, redirect);
+        let forward = button_at(&output, "Forward").expect("the forward button is not there");
+        click_at(&mut app, &ctx, forward);
         let output = frame(&mut app, &ctx);
         let text = screen_text(&output);
         assert!(
-            text.contains("Redirect to"),
-            "the redirect did not ask for a target:\n{text}"
+            text.contains("Forward to"),
+            "the forward did not ask for a target:\n{text}"
+        );
+    }
+
+    /// The rule is the account's own, and it is findable.
+    ///
+    /// A rule the user cannot find is a rule that is never set, so it
+    /// is a block of its own on the account page — with the number and
+    /// the delay in it.
+    #[tokio::test]
+    async fn the_account_page_carries_the_forwarding_rule() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.view = View::Account;
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("FORWARDING"),
+            "the account page has no forwarding block:\n{text}"
+        );
+
+        // The block is folded away until it is asked for.
+        open_block(&mut app, &ctx, "FORWARDING");
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("Forward to:"),
+            "the forwarding block has no field for the number:\n{text}"
+        );
+        assert!(
+            text.contains("seconds"),
+            "the forwarding block has no field for the delay:\n{text}"
+        );
+    }
+
+    /// The rule is saved with the account.
+    ///
+    /// The account is where the rule lives, so the store is where it
+    /// has to end up — and the number and the delay are both of them.
+    #[tokio::test]
+    async fn the_forwarding_rule_is_saved_with_the_account() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        app.view = View::Account;
+
+        let account = app.accounts[0].clone();
+        {
+            // The user fills the rule in.
+            let draft = app.draft_of(&account);
+            draft.forward_to = "200".to_string();
+            draft.forward_delay_sec = "5".to_string();
+        }
+        // And presses Save.
+        app.save_account(&account.id);
+
+        let stored = app
+            .accounts
+            .iter()
+            .find(|a| a.id == account.id)
+            .expect("the account is gone");
+        assert_eq!(stored.forward_to, "200");
+        assert_eq!(stored.forward_delay_sec, 5);
+
+        // And it comes back into the form the next time the account is
+        // opened.
+        reload_the_editor(&mut app);
+        let draft = app.draft_of(&account);
+        assert_eq!(draft.forward_to, "200");
+        assert_eq!(draft.forward_delay_sec, "5");
+    }
+
+    /// A call the account forwards **at once** is not the user's to
+    /// answer.
+    ///
+    /// The call is on its way to the target before the user hears it,
+    /// so there is no modal and no call bar: a modal for a call that
+    /// is gone is a modal the user cannot dismiss.
+    #[tokio::test]
+    async fn a_call_the_account_forwards_at_once_is_not_asked_for() {
+        let (mut app, bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        // The rule: everything that comes in goes to 200, at once.
+        app.accounts[0].forward_to = "200".to_string();
+        app.accounts[0].forward_delay_sec = 0;
+
+        let mut incoming = incoming_event();
+        incoming.call_id = "call-fwd".to_string();
+        bus.publish("acct-ui-1", incoming);
+
+        frame(&mut app, &ctx);
+
+        let call = app
+            .call_views
+            .get("call-fwd")
+            .expect("the call is not in the list");
+        assert_eq!(call.state, "forwarded");
+        assert_eq!(call.forwarded_to, "200");
+        assert!(
+            app.incoming_call().is_none(),
+            "the forwarded call is still asking for an answer"
+        );
+    }
+
+    /// The history says what happened to a forwarded call.
+    ///
+    /// A call that was sent to 200 and a call that was let ring look
+    /// the same otherwise, and they are not the same thing: the row
+    /// says **Forwarded** and names the number it went to.
+    #[tokio::test]
+    async fn the_history_row_of_a_forwarded_call_says_so() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        let mut record = CallRecord::from_incoming(
+            "acct-ui-1",
+            "call-fwd",
+            "sip:6666@sip.example.com",
+            "6666",
+            "Alice",
+            1_700_000_000_000,
+            1_700_000_005_000,
+            302,
+            "",
+            false,
+        );
+        record.forwarded_to = "200".to_string();
+        app.history_rows = vec![record.clone()];
+        app.view = View::History;
+
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("Forwarded"),
+            "the row does not say the call was forwarded:\n{text}"
+        );
+
+        // The details name the number it went to.
+        app.history_expanded = Some(record.id);
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("Forwarded to: 200"),
+            "the details do not name the number:\n{text}"
+        );
+    }
+
+    /// A forwarded call is in the history — once.
+    ///
+    /// The `302` ends the call here: the app moved it on, and the peer
+    /// will not say so, because a moved call is not a call that was
+    /// hung up. The dialog may end later as well, and the row is the
+    /// call's — not the end's.
+    #[tokio::test]
+    async fn a_forwarded_call_is_recorded_once() {
+        let (mut app, bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        // The rule: everything that comes in goes to 200, at once.
+        app.accounts[0].forward_to = "200".to_string();
+
+        let mut incoming = incoming_event();
+        incoming.call_id = "call-fwd".to_string();
+        bus.publish("acct-ui-1", incoming);
+
+        // The `302` goes out: the call ends here.
+        let mut ended = CallEvent::new(CallEventType::CallEnded);
+        ended.call_id = "call-fwd".to_string();
+        ended.call_direction = Some(Direction::Incoming);
+        ended.call_state = "ended".to_string();
+        ended.sip_code = 302;
+        ended.hangup_cause = "Moved Temporarily".to_string();
+        bus.publish("acct-ui-1", ended.clone());
+
+        // And the dialog ends later as well.
+        bus.publish("acct-ui-1", ended);
+
+        // The history is written on the runtime (§6), so the row is
+        // there after a frame or two.
+        let db = app.db.clone();
+        let mut rows = Vec::new();
+        for _ in 0..50 {
+            frame(&mut app, &ctx);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            rows = HistoryStore::new(&db).recent(10).expect("the history");
+            if !rows.is_empty() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            rows.len(),
+            1,
+            "the forwarded call is not in the history exactly once:\n{rows:?}"
+        );
+        let row = &rows[0];
+        assert_eq!(row.forwarded_to, "200");
+        assert_eq!(row.sip_code, 302);
+        assert!(!row.answered);
+        assert_eq!(row.direction, HistoryDirection::Incoming);
+        // And the row says **Forwarded**, not **Missed**.
+        assert_eq!(
+            classify_result(
+                row.direction,
+                row.sip_code,
+                row.duration_sec,
+                row.answered,
+                &row.hangup_cause,
+                !row.forwarded_to.is_empty(),
+            ),
+            CallResult::Forwarded
         );
     }
 

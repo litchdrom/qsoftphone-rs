@@ -11,7 +11,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
+use rsipstack::dialog::dialog::{DialogState, DialogStateSender, TerminatedReason};
 use rsipstack::dialog::dialog_layer::DialogLayer;
 use rsipstack::dialog::invite_dialog::InviteDialog;
 use rsipstack::platform::CancellationToken;
@@ -25,6 +27,7 @@ use qsoftphone_core::sip::blf::{BlfState, DialogInfo, Presence};
 use qsoftphone_media::{MediaConfig, MediaSession};
 
 use crate::blf::{BlfEvent, BlfLamp, BlfSubscription};
+use crate::forward::ForwardRule;
 use crate::inspector::PublicAddress;
 use crate::summary::SummarySubscription;
 
@@ -80,6 +83,15 @@ pub struct AccountSession {
     /// sender that the handler reads, and the INVITE the response is
     /// built from.
     ringing_calls: Mutex<HashMap<String, (Request, TransactionEventSender)>>,
+    /// The state channel of each call, keyed by SIP Call-ID.
+    ///
+    /// The channel is what turns the dialog's state into the events the
+    /// interface sees, and it is also how a call is ended **from the
+    /// outside**: a forwarded call is over the moment the `302` goes
+    /// out — the app is not in it any more, it moved it on — and the
+    /// peer never says so, because a `302` is not a call that is hung
+    /// up. The sender is kept here so that the forward can say so.
+    state_senders: Mutex<HashMap<String, DialogStateSender>>,
     /// What the media of a call should be.
     ///
     /// The settings are global, as they were in the C++: the `media`
@@ -92,6 +104,14 @@ pub struct AccountSession {
     /// it is off. A per-account switch would be a thing to remember,
     /// and the user asked for the one that is not.
     auto_answer: Arc<RwLock<AutoAnswerConfig>>,
+    /// Where this account's calls go, and how long they ring first.
+    ///
+    /// The rule is the **account's** own, and the user changes it
+    /// while the app is running — so it lives behind a lock and the
+    /// app writes through the handle. A rule that needed a
+    /// re-registration to take effect would be a rule nobody would
+    /// use.
+    forward: Arc<RwLock<ForwardRule>>,
     /// The Busy Lamp Field subscriptions of this account, by extension.
     ///
     /// They live here because the `NOTIFY` that updates them arrives on
@@ -118,6 +138,12 @@ impl AccountSession {
         auto_answer: Arc<RwLock<AutoAnswerConfig>>,
     ) -> Arc<Self> {
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
+        // The rule comes with the account: the session is made for an
+        // account, and the account says where its calls go.
+        let forward = Arc::new(RwLock::new(ForwardRule::of(
+            &account.forward_to,
+            Duration::from_secs(u64::from(account.forward_delay_sec)),
+        )));
         Arc::new(Self {
             account,
             endpoint,
@@ -129,8 +155,10 @@ impl AccountSession {
             consultations: Mutex::new(HashMap::new()),
             targets: Mutex::new(HashMap::new()),
             ringing_calls: Mutex::new(HashMap::new()),
+            state_senders: Mutex::new(HashMap::new()),
             media_config,
             auto_answer,
+            forward,
             blf: Mutex::new(HashMap::new()),
             summary: Mutex::new(None),
         })
@@ -167,6 +195,25 @@ impl AccountSession {
             .clone()
     }
 
+    /// Where this account's calls go, and how long they ring first.
+    pub fn forward(&self) -> ForwardRule {
+        self.forward.read().expect("forward rule").clone()
+    }
+
+    /// The rule, set.
+    ///
+    /// The app sets it when the user saves the account, so a rule that
+    /// was changed takes effect without the account being registered
+    /// again.
+    pub fn set_forward(&self, rule: ForwardRule) {
+        *self.forward.write().expect("forward rule") = rule;
+    }
+
+    /// The shared handle to the rule.
+    pub fn forward_handle(&self) -> Arc<RwLock<ForwardRule>> {
+        self.forward.clone()
+    }
+
     /// Remember a dialog so the UI can act on it later.
     pub fn remember(&self, call_id: &str, dialog: InviteDialog) {
         self.dialogs
@@ -192,6 +239,52 @@ impl AccountSession {
             .lock()
             .expect("ringing lock")
             .remove(call_id);
+        self.state_senders
+            .lock()
+            .expect("state sender lock")
+            .remove(call_id);
+    }
+
+    /// Remember the state channel of a call.
+    ///
+    /// The channel is the one the dialog's states go through, and the
+    /// one that turns them into the events the interface sees.
+    pub fn remember_states(&self, call_id: &str, sender: DialogStateSender) {
+        self.state_senders
+            .lock()
+            .expect("state sender lock")
+            .insert(call_id.to_string(), sender);
+    }
+
+    /// Say that a call is over.
+    ///
+    /// A forwarded call is over the moment the `302 Moved Temporarily`
+    /// goes out: the app is not in it any more — it moved it on — and
+    /// the peer will not say so, because a moved call is not a call
+    /// that was hung up. The dialog stays in `Early` until something
+    /// else finishes it, so without this the call would ring for ever
+    /// on the screen and would never reach the history.
+    ///
+    /// The state goes through the same channel the dialog's own states
+    /// go through, so the call's end is published in the one place that
+    /// publishes a call's end.
+    pub fn end_the_call(&self, call_id: &str, reason: TerminatedReason) {
+        let Some(sender) = self
+            .state_senders
+            .lock()
+            .expect("state sender lock")
+            .get(call_id)
+            .cloned()
+        else {
+            // The call is already over: it said so itself.
+            return;
+        };
+        let Some(dialog) = self.dialog(call_id) else {
+            return;
+        };
+        sender
+            .send(DialogState::Terminated(dialog.id(), reason))
+            .ok();
     }
 
     /// Remember the INVITE and the transaction of a call that is

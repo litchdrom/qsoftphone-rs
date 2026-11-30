@@ -143,6 +143,22 @@ pub struct Account {
     /// account — see
     /// [`crate::model::status::StatusDefinition`].
     pub status: String,
+    /// The number the calls of this account are forwarded to. Empty =
+    /// no forwarding.
+    ///
+    /// The rule is **per account** and not per user: the account on
+    /// the night desk sends everything to a mobile, and the office
+    /// account does not. It is a plain number — the same string the
+    /// dialer would dial — so a rule that points at a short code and
+    /// one that points at a full number are written by the same code.
+    pub forward_to: String,
+    /// How long a call rings before it is forwarded. 0 = at once.
+    ///
+    /// Zero is the unconditional case: the call is forwarded the
+    /// moment it arrives and the user never hears it. A delay of N is
+    /// the *no answer → forward* case: the call rings for the user
+    /// for N seconds and goes on its own way if nobody picks it up.
+    pub forward_delay_sec: u32,
     /// Epoch milliseconds.
     pub created_at: i64,
     /// Epoch milliseconds.
@@ -213,6 +229,30 @@ impl Account {
             return None;
         }
         Some(format!("{prefix}{extension}"))
+    }
+
+    /// The number the calls of this account are forwarded to.
+    ///
+    /// `None` when the account has no rule: an account with an empty
+    /// (or blank) `forward_to` forwards nothing. The number is
+    /// trimmed, because a rule that points at " " points at nothing —
+    /// and the callers of this must not have to ask that question
+    /// themselves.
+    pub fn forward_target(&self) -> Option<&str> {
+        let target = self.forward_to.trim();
+        if target.is_empty() {
+            None
+        } else {
+            Some(target)
+        }
+    }
+
+    /// How long a call rings before it is forwarded.
+    ///
+    /// Zero seconds is the unconditional case: the call is forwarded
+    /// the moment it arrives.
+    pub fn forward_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.forward_delay_sec))
     }
 }
 
@@ -439,5 +479,36 @@ mod tests {
         let mut account = Account::new("Office", "example.com", "104", "", "udp");
         account.blf_pickup_prefix = "  **  ".to_string();
         assert_eq!(account.pickup_target(" 104 ").as_deref(), Some("**104"));
+    }
+
+    #[test]
+    fn an_account_with_no_forwarding_rule_forwards_nothing() {
+        // The rule is off until the user says where the calls go.
+        let account = Account::new("Office", "example.com", "104", "", "udp");
+        assert_eq!(account.forward_target(), None);
+        assert_eq!(account.forward_delay(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn a_blank_forwarding_rule_forwards_nothing() {
+        // A rule that points at " " points at nothing.
+        let mut account = Account::new("Office", "example.com", "104", "", "udp");
+        account.forward_to = "   ".to_string();
+        assert_eq!(account.forward_target(), None);
+    }
+
+    #[test]
+    fn the_forwarding_target_is_the_number_it_points_at() {
+        let mut account = Account::new("Office", "example.com", "104", "", "udp");
+        account.forward_to = " 200 ".to_string();
+        assert_eq!(account.forward_target(), Some("200"));
+    }
+
+    #[test]
+    fn the_forwarding_delay_is_the_time_the_call_rings() {
+        // A delay of N is the *no answer → forward* case.
+        let mut account = Account::new("Office", "example.com", "104", "", "udp");
+        account.forward_delay_sec = 15;
+        assert_eq!(account.forward_delay(), std::time::Duration::from_secs(15));
     }
 }

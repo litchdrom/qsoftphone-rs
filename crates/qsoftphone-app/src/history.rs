@@ -24,7 +24,11 @@ const MAX_ROWS: usize = 500;
 /// What the UI asks the history for.
 enum Command {
     /// Store a finished call.
-    Record(CallRecord),
+    ///
+    /// The record is boxed: it is a wide struct, and an enum that
+    /// carries it whole makes every command as wide as the widest
+    /// variant.
+    Record(Box<CallRecord>),
     /// Ask for the rows that match a search.
     Query {
         text: String,
@@ -59,7 +63,7 @@ impl HistoryService {
 
     /// Store a finished call. The write happens on the runtime.
     pub fn record(&self, record: CallRecord) {
-        let _ = self.commands.send(Command::Record(record));
+        let _ = self.commands.send(Command::Record(Box::new(record)));
     }
 
     /// Ask for the rows that match a search.
@@ -93,7 +97,7 @@ async fn worker(
 
     while let Some(command) = inbox.recv().await {
         let record = match command {
-            Command::Record(record) => Some(record),
+            Command::Record(record) => Some(*record),
             Command::Query {
                 text: new_text,
                 direction: new_direction,

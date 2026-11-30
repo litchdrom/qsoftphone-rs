@@ -7350,16 +7350,22 @@ still **600** entries.
 
 ## M7 — The forward, and the video
 
-*Planned. Nothing here is built yet: this is the schedule, and what
-each part costs. It was asked for after M6.35.*
+*M7.1 is built. The video is not: it is the schedule, and what each part
+costs. It was asked for after M6.35.*
 
 Two features, and they do not belong in one milestone. The **forward**
-is signalling and history, and it fits this tree exactly. The **video**
-brings a C library into a build that has none, and §8 of the brief puts
-it out of scope; it is scheduled anyway, and the cost is written down
-here rather than found out in the middle of the milestone.
+is signalling and history, and it fits this tree exactly — and it is
+done. The **video** brings a C library into a build that has none, and
+§8 of the brief puts it out of scope; it is scheduled anyway, and the
+cost is written down here rather than found out in the middle of the
+milestone.
 
 ### M7.1 — The forwarding rule
+
+*"Nope. 501 on video offer. let's skip h265 for a while. Codecs should be
+configurable in man settings also as video source. I mean unconditional
+forward or with selected delay. All calls with 0 delay. Settings per
+accout."*
 
 **What was asked for:** an **unconditional forward**, or a forward after
 a **selected delay**, on **every call** of the account, with the delay
@@ -7375,14 +7381,16 @@ transfer should land in the same realm as the call they're already on".
 Nothing there forwards a call that is still **ringing**, and nothing
 there writes the forward down.
 
-**What this build already has.** The `302 Moved Temporarily` of M6.1: a
+**What this build already had.** The `302 Moved Temporarily` of M6.1: a
 button on the incoming-call screen that sends the caller somewhere else,
 with a `Contact` naming the target. The call is never answered and the
-**server** does the moving. What is missing is that nothing *triggers*
+**server** does the moving. What was missing is that nothing *triggers*
 it by itself, and that nothing **records** it.
 
-**The setting** — on the account editor, next to the account's own
-ringtone:
+#### The setting — on the account editor
+
+The rule is the account's own, and it is a block of its own — a rule the
+user cannot find is a rule that is never set:
 
 | field | meaning |
 |---|---|
@@ -7396,11 +7404,83 @@ the `180 Ringing` goes out as usual, and if nobody answers it the `302`
 follows when the time is up. The default is **0** — every call, at
 once.
 
-**The record** — the point of the feature. `history_direction` turns
-every unanswered incoming call into **missed** unless the code is `603`,
-and a `302` is not a `603` — so a call that was forwarded away lands in
-the history as a call that was let ring, and the number it was sent to
-is thrown away. The row of a forwarded call:
+The fields are on the **account page**, under a **FORWARDING** header,
+just above **Save**:
+
+```text
+FORWARDING
+Every call that comes in on this account is sent to the number below — at
+once, or after it has rung for a while.
+Forward to: [  200  ] after [ 0 ] seconds
+Zero seconds forwards the call the moment it arrives. Leave the number
+empty to turn the forwarding off. The call is recorded in the history as
+Forwarded.
+```
+
+**Save** writes the rule to the account **and** into the live session
+(`push_forward_rule`), so a rule the user changes takes effect at once
+— a rule that needed a re-registration to take effect would be a rule
+nobody would use.
+
+#### What happens
+
+The rule lives in the SIP layer, on the account's own session
+(`AccountSession::forward`), and it is armed in
+`handle_incoming_invite` right where the auto answer is armed — the
+same way, on the runtime and not on the interface thread (§3):
+
+```text
+INVITE comes in
+  → 100 Trying, 180 Ringing
+  → the rule is read
+  → delay 0: the 302 goes out now
+    delay N: the 302 goes out in N seconds
+  → the 302 carries the target in its Contact
+  → the call is never answered here
+```
+
+The forward is the **existing** `302 Moved Temporarily` (RFC 3261 §21.4):
+the caller is told to try the target instead, and the **server** does
+the moving. The target is a number or a SIP URI, and a bare number is
+made into a URI the way a dialled number is — `sip:200@` the account's
+own registrar — so the call lands in the realm it came in on.
+
+The forward goes out **only while the call is still ringing**: the user
+may have answered it, or declined it, in the meantime, and a call that
+was answered is not one to forward. That check is the same one the auto
+answer makes (`may_act_while_ringing`).
+
+A rule that forwards **at once** keeps the call off the screen: the
+call's state becomes **forwarded**, so there is no incoming-call modal
+and no call bar — a modal for a call that is gone is a modal the user
+cannot dismiss. The call is still a call, and it is still in the
+history.
+
+#### The call ends when the `302` goes out
+
+A forwarded call is over the moment the `302 Moved Temporarily` goes
+out: the app is not in it any more — it moved it on. The peer will not
+say so, because a moved call is not a call that was hung up, and the
+dialog stays in `Early` until something else finishes it. Without this
+the call would ring for ever on the screen, and it would **never reach
+the history** — which is the whole point of the feature.
+
+So the call layer says so itself: the `302` ends the call, with the
+`302` as the code, and the end goes through the same channel the
+dialog's own states go through — so the call's end is published in the
+one place that publishes a call's end, and the dialog is cleaned up
+with it. A call is recorded **once**: the row is the call's, not the
+end's, and a dialog that ends later must not write a second row.
+
+#### The record — the point of the feature
+
+`history_direction` turns every unanswered incoming call into **missed**
+unless the code is `603`, and a `302` is not a `603` — so a call that
+was forwarded away would land in the history as a call that was let
+ring, and the number it was sent to would be thrown away. The `forwarded`
+flag is therefore passed **explicitly** to `classify_result` and
+`history_direction` rather than inferred from the `302`. The row of a
+forwarded call:
 
 | field | value | why |
 |---|---|---|
@@ -7414,24 +7494,53 @@ is thrown away. The row of a forwarded call:
 
 The result is a badge of its own (amber), the legend gets a row, and
 the **missed-call count does not move**: a forwarded call is not a
-missed one, and the number that counts them has to be right. With a
-delay, the row's duration is the time the call rang before it went —
-the one number that says how long the rule waited.
+missed one, and the number that counts them has to be right.
+
+The column is **new**, so the database is migrated: `calls.forwarded_to`
+is added to the existing rows as `NULL` and read leniently, and the
+two account columns are added with their defaults — `forward_to` empty
+and `forward_delay_sec` **0**, so an account that was there before is
+an account with no rule.
 
 **The one-off forward stays.** The button on the incoming-call screen
 says **Forward** and forwards that one call now, with the same column
-and the same badge. The rule is what is new.
+and the same badge — the button was called *Redirect* before, and it is
+called *Forward* now because the call page already has a **Transfer**
+button that does something else, and because *forward* is the word the
+user asked for. The rule is what is new.
 
-**The work.** Core — the two fields and where the account keeps them
-(the account has a policy block already), the `forwarded_to` column and
-its migration, the `Forwarded` result, the two classification rules.
-SIP — the `302` is built and tested; what is new is that the app
-**calls** it by itself when the rule and the delay say so. App — the
-two fields on the account editor, the badge, the legend, the details,
-the missed count. Tests — a `302` is *Forwarded* and not *Missed*, the
-column round-trips, the old rows survive the migration, an account with
-a rule forwards every call, a delay of 0 forwards at once and a delay
-of N forwards after N seconds.
+#### What is proved, and how
+
+* **The `302` goes out over a real UDP socket** —
+  `crates/qsoftphone-sip/tests/forwarding.rs` sends an INVITE the way a
+  PBX sends one and reads what comes back: the `180 Ringing`, the
+  `302 Moved Temporarily`, and the `Contact: sip:200@example.com` in
+  it. The call is **never** answered — no `200 OK` goes out. And the
+  call **ends**: the end comes through the same channel the dialog's
+  own states come through, with the `302` as the code.
+* **A rule with a delay waits.** The same test with a delay of one
+  second: half a second in, the call is still the user's and there is
+  no `302`; after the delay, the `302` is there.
+* **An account with no rule keeps the call ringing** — no `302`.
+* **The rule is saved with the account** and comes back into the form
+  when the account is opened again — the app's own test, on the real
+  store.
+* **A call the account forwards at once is not asked for** — no modal,
+  and the call's state is **forwarded** with the target on it.
+* **The history row says it**: the badge reads **Forwarded**, and the
+  details say **Forwarded to: 200**.
+* **The call is recorded once.** The row is the call's, not the end's:
+  a forwarded call ends twice — the `302` ends it here, and the dialog
+  may end later as well — and the second end must not write a second
+  row. The app's own test writes the row and reads the database back.
+* **The column round-trips** and the old rows survive the migration —
+  the core crate's own tests.
+
+#### The dependency cost: nothing
+
+No new package: the `302` is the one M6.1 already had, the rule is a
+struct of its own, and the timer is tokio's. The Windows tree is still
+**324** package names, and the lock file is still **600** entries.
 
 ### M7.2 — The video session
 
@@ -7664,7 +7773,7 @@ Taken from the brief, recorded here so they are not re-litigated:
 | **M6.34** | The **text messages**: the SIP `MESSAGE` of RFC 3428 in and out — a **Messages** page with the conversations, the open conversation, the composer and the unread count, the requests built by hand with the digest retry, the `200 OK` answered before the text is read, and a message that did not go out **said so** on the status line with the text left in the composer | **done** |
 | **M6.35** | The **message summary**: the SIP SIMPLE half — the `message-summary` subscription of RFC 3428 with the `simple-message-summary` document read by hand, the `Messages-Waiting` header of RFC 3840 on the `REGISTER` answer, and a **messages are waiting** indicator in the panel and on the Messages page | **done** |
 | M6 | Settings & polish: accounts UI, transport selection, SIP domain, outbound proxy, ringtone, the feature codes of §5.9 | the ringtone is done in M6.1 and M6.2 |
-| **M7.1** | The **forwarding rule**: per account, a target and a delay (**0** = at once), every call on that account is forwarded with the `302`, and the history row says **Forwarded** and names the target — the one-off **Forward** button records the same way | **planned** |
+| **M7.1** | The **forwarding rule**: per account, a target and a delay (**0** = at once), every call on that account is forwarded with the `302`, and the history row says **Forwarded** and names the target — the one-off **Forward** button records the same way | **done** |
 | **M7.2** | The **video session**: the `m=video` line in the offer and the answer, the second RTP stream on the call, the **video codecs** and the **video source** in the main settings, and the video panel in the call page — proved against the loopback peer, because the server answers **501** | **planned** |
 | **M7.3** | The first video codec: **H264** through `openh264` — the picture encoded, sent, received and decoded | **planned** |
 | **M7.4** | The second video codec: **VP8** and **VP9**, and what a bundled FFmpeg costs | **planned** |
@@ -7733,7 +7842,7 @@ player lands.
 **Verified in this repository:**
 
 * `cargo build --workspace` succeeds (rustc 1.98.1, MSVC).
-* `cargo test --workspace` — 726 tests, all passing.
+* `cargo test --workspace` — 750 tests, all passing.
 * `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 * `cargo fmt --all --check` is clean.
 * `--smoke` starts the app, creates the directories, the log file and
@@ -8393,14 +8502,36 @@ player lands.
   format the call was set up with — `a=rtpmap:8 PCMA/8000`, the
   negotiated payload type and not the codec's own. The hold comes off
   with `a=sendrecv`, and the interface is told about both.
+* **A call the account forwards is moved on, and never answered.** Over a
+  real UDP socket: the `180 Ringing` goes out, the `302 Moved
+  Temporarily` follows with `Contact: sip:200@example.com` in it, and no
+  `200 OK` goes out at all. A rule with a delay waits first — half a
+  second into a one-second delay there is still no `302` — and an
+  account with no rule keeps the call ringing. The history row of the
+  call says **Forwarded** and names the number it went to.
+* **The user's own Asterisk 22.8.0 moved a call on, by the rule.** The
+  PBX's own INVITE for extension 104 — `From: <sip:6666@193.178.169.164>`,
+  `CSeq: 4012` — came in while the account's rule said 105: the app
+  answered `100 Trying`, then `180 Ringing`, then **`302 Moved
+  Temporarily`** with `Contact: <sip:105@193.178.169.164:5161>` — and the
+  **PBX acknowledged it**, so the move was the server's, not the app's.
+  The log says `the call was forwarded by the rule`.
+* **The forwarded call is in the user's own history, and it says
+  Forwarded.** The row in the app's own database: `incoming`, the caller
+  `6666`, `sip_code` **302**, `answered` false, `forwarded_to` **105**,
+  the cause *302 Moved Temporarily*. The history page shows the amber
+  **Forwarded** badge — and, in the row's details, **Forwarded to: 105**.
+  The call is not in the calls list any more: it is over.
 
 **Not verified:**
 
-* **The forwarding rule and the video are not built.** They are scheduled in
-  [M7](#m7--the-forward-and-the-video) — the per-account rule and its history
-  row, the video session, the codecs and what each of them costs — and none of
-  it is in this build yet. The **501** on a video offer was measured on the
-  user's own server, not by this build: there is no video in it to measure.
+* **The video is not built.** It is scheduled in
+  [M7](#m7--the-forward-and-the-video) — the video session, the codecs and
+  the video source in the main settings, and what each of them costs — and
+  none of it is in this build yet. The **501** on a video offer was measured
+  on the user's own server, not by this build: there is no video in it to
+  measure. **H265** is put aside rather than dropped, and the reasons are
+  written down in the milestone.
 
 * **A message the PBX sends to the app has not been seen arriving.** The
   app's own direction is proved both ways: the outgoing `MESSAGE` reaches

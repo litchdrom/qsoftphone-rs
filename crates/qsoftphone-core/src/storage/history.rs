@@ -31,8 +31,8 @@ impl<'a> HistoryStore<'a> {
                 "INSERT INTO calls
                     (account_id, call_id, direction, remote_number, remote_uri,
                      remote_name, dialed_number, started_at, ended_at, duration_sec,
-                     sip_code, hangup_cause, answered, recorded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     sip_code, hangup_cause, answered, recorded, forwarded_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     record.account_id,
                     record.call_id,
@@ -48,6 +48,7 @@ impl<'a> HistoryStore<'a> {
                     record.hangup_cause,
                     record.answered as i64,
                     record.recorded as i64,
+                    record.forwarded_to,
                 ],
             )?;
             Ok(conn.last_insert_rowid())
@@ -61,7 +62,7 @@ impl<'a> HistoryStore<'a> {
                 "SELECT id, account_id, call_id, direction, remote_number, remote_uri,
                         remote_name, dialed_number, started_at, ended_at, duration_sec,
                         sip_code,
-                        hangup_cause, answered, recorded
+                        hangup_cause, answered, recorded, forwarded_to
                  FROM calls
                  ORDER BY started_at DESC, id DESC
                  LIMIT ?1",
@@ -82,7 +83,7 @@ impl<'a> HistoryStore<'a> {
                 "SELECT id, account_id, call_id, direction, remote_number, remote_uri,
                         remote_name, dialed_number, started_at, ended_at, duration_sec,
                         sip_code,
-                        hangup_cause, answered, recorded
+                        hangup_cause, answered, recorded, forwarded_to
                  FROM calls WHERE call_id = ?1 ORDER BY id DESC LIMIT 1",
             )?;
             let mut rows = stmt.query(params![call_id])?;
@@ -117,7 +118,7 @@ impl<'a> HistoryStore<'a> {
                 "SELECT id, account_id, call_id, direction, remote_number, remote_uri,
                         remote_name, dialed_number, started_at, ended_at, duration_sec,
                         sip_code,
-                        hangup_cause, answered, recorded
+                        hangup_cause, answered, recorded, forwarded_to
                  FROM calls
                  WHERE (?1 = ''
                         OR remote_number LIKE ?2 ESCAPE '\\'
@@ -188,6 +189,12 @@ fn escape_like(term: &str) -> String {
 
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<CallRecord> {
     let direction: String = row.get(3)?;
+    // Where a forwarded call went. The column was added after the
+    // first release, so a row that was written before it has nothing
+    // in it at all — and one unreadable row must not break the whole
+    // list. Such a call was not forwarded, and saying so is the
+    // truth.
+    let forwarded_to: Option<String> = row.get(15)?;
     Ok(CallRecord {
         id: row.get(0)?,
         account_id: account_id_of(row)?,
@@ -197,6 +204,7 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<CallRecord> {
         remote_uri: row.get(5)?,
         remote_name: row.get(6)?,
         dialed_number: row.get(7)?,
+        forwarded_to: forwarded_to.unwrap_or_default(),
         started_at: row.get(8)?,
         ended_at: row.get(9)?,
         duration_sec: row.get(10)?,
@@ -460,6 +468,69 @@ mod tests {
     }
 
     #[test]
+    fn the_forwarded_target_round_trips() {
+        // The number a call was sent to is the one thing the row
+        // cannot do without: it is the answer to "where did that call
+        // go?".
+        let db = Db::open_in_memory().unwrap();
+        let store = HistoryStore::new(&db);
+
+        let mut record = CallRecord::from_incoming(
+            "acct-1",
+            "call-fwd",
+            "sip:6666@host",
+            "6666",
+            "Alice",
+            1_000,
+            2_000,
+            302,
+            "",
+            false,
+        );
+        record.forwarded_to = "200".to_string();
+        store.record(&record).unwrap();
+
+        let fetched = store.by_call_id("call-fwd").unwrap().unwrap();
+        assert_eq!(fetched.forwarded_to, "200");
+
+        // And it travels through the list and the search too.
+        let recent = store.recent(10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].forwarded_to, "200");
+
+        let hits = store.search("6666", None, 50).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].forwarded_to, "200");
+    }
+
+    #[test]
+    fn a_call_that_was_not_forwarded_has_no_target() {
+        // Empty means it was not forwarded — the column is there for
+        // every row, and it says nothing for the ones that need no
+        // saying.
+        let db = Db::open_in_memory().unwrap();
+        let store = HistoryStore::new(&db);
+
+        store
+            .record(&CallRecord::from_incoming(
+                "acct-1",
+                "call-plain",
+                "sip:6666@host",
+                "6666",
+                "Alice",
+                1_000,
+                2_000,
+                200,
+                "Normal",
+                true,
+            ))
+            .unwrap();
+
+        let fetched = store.by_call_id("call-plain").unwrap().unwrap();
+        assert_eq!(fetched.forwarded_to, "");
+    }
+
+    #[test]
     fn a_database_written_by_the_old_schema_still_takes_a_uuid_account() {
         // The first schema declared `account_id INTEGER`, and there
         // are databases on disk with that table already. SQLite keeps
@@ -492,6 +563,23 @@ mod tests {
 
         let db = Db::open(&path).unwrap();
         let store = HistoryStore::new(&db);
+
+        // A row that was written without the new column has nothing in
+        // it — and it still comes back, with no target: such a call
+        // was not forwarded.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO calls (call_id, direction, remote_number, remote_uri, remote_name,
+                                    dialed_number, started_at, ended_at, duration_sec, sip_code,
+                                    hangup_cause, answered, recorded)
+                 VALUES ('old-call', 'incoming', '6666', 'sip:6666@host', 'Alice', '6666',
+                         1000, 2000, 1, 200, 'Normal', 1, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
         let account = "7b797ac0-0642-46b4-b1ad-f25912da318e";
         let record = CallRecord::from_incoming(
             account,
@@ -510,6 +598,13 @@ mod tests {
         let fetched = store.by_call_id("call-1").unwrap().unwrap();
         assert_eq!(fetched.account_id, account);
         assert_eq!(fetched.remote_number, "6666");
+
+        // The row that was written before the forwarding existed has
+        // nothing in the new column — and it still comes back, with
+        // no target: such a call was not forwarded.
+        let old = store.by_call_id("old-call").unwrap().unwrap();
+        assert_eq!(old.forwarded_to, "");
+        assert_eq!(old.remote_number, "6666");
 
         let _ = std::fs::remove_file(&path);
     }

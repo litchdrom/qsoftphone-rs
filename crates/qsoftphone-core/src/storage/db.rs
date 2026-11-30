@@ -74,7 +74,13 @@ impl Db {
                     status               TEXT    NOT NULL DEFAULT 'ready',
                     status_action        TEXT    NOT NULL DEFAULT '',
                     created_at           INTEGER NOT NULL DEFAULT 0,
-                    updated_at           INTEGER NOT NULL DEFAULT 0
+                    updated_at           INTEGER NOT NULL DEFAULT 0,
+                    -- The forwarding rule of the account. The two
+                    -- columns are at the end of the table, because
+                    -- that is where an older database gets them when
+                    -- it is brought up to this schema.
+                    forward_to           TEXT    NOT NULL DEFAULT '',
+                    forward_delay_sec    INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS contacts (
@@ -103,7 +109,11 @@ impl Db {
                     sip_code      INTEGER,
                     hangup_cause  TEXT,
                     answered      INTEGER,
-                    recorded      INTEGER
+                    recorded      INTEGER,
+                    -- Where the call went, when it was forwarded. Empty
+                    -- = it was not forwarded. At the end of the table,
+                    -- like every column that was added later.
+                    forwarded_to  TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_calls_started_at
                     ON calls(started_at);
@@ -175,6 +185,21 @@ impl Db {
             // account that is already in the table keeps the lamps it
             // has and does not start picking up other people's calls.
             ("accounts", "blf_pickup_prefix", "TEXT NOT NULL DEFAULT ''"),
+            // The forwarding rule of the account: the number its calls
+            // go to, and how long they ring there first. Empty and
+            // zero on an account that is already in the table — it
+            // forwards nothing, exactly as it did before the rule
+            // existed.
+            ("accounts", "forward_to", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "accounts",
+                "forward_delay_sec",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            // Where a forwarded call went. Empty on a row that was
+            // written before the forwarding existed — such a call was
+            // not forwarded, and saying so is the truth.
+            ("calls", "forwarded_to", "TEXT"),
         ];
         self.with_conn(|conn| {
             for (table, column, ty) in additions {
@@ -410,6 +435,109 @@ mod tests {
             headers, "[]",
             "the new column starts empty, so the account has no headers"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_database_gains_the_forwarding_columns() {
+        // The forwarding rule and the column that says where a
+        // forwarded call went are both columns added after the first
+        // release: an older database has to be brought up to them, and
+        // the rows that are already in it have to survive.
+        let dir = std::env::temp_dir().join(format!("qsoftphone-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("forward.sqlite");
+
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (
+                    id                   TEXT    PRIMARY KEY,
+                    label                TEXT    NOT NULL DEFAULT '',
+                    registrar            TEXT    NOT NULL DEFAULT '',
+                    user                 TEXT    NOT NULL DEFAULT '',
+                    password             TEXT    NOT NULL DEFAULT '',
+                    transport            TEXT    NOT NULL DEFAULT 'udp',
+                    domain               TEXT    NOT NULL DEFAULT '',
+                    outbound_proxy       TEXT    NOT NULL DEFAULT '',
+                    caller_id_header     TEXT    NOT NULL DEFAULT '',
+                    dialed_number_header TEXT    NOT NULL DEFAULT '',
+                    capture_headers      TEXT    NOT NULL DEFAULT '[]',
+                    crm_preset_id        TEXT    NOT NULL DEFAULT '',
+                    created_at           INTEGER NOT NULL DEFAULT 0,
+                    updated_at           INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE calls (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id    TEXT,
+                    call_id       TEXT,
+                    direction     TEXT,
+                    remote_number TEXT,
+                    remote_uri    TEXT,
+                    remote_name   TEXT,
+                    dialed_number TEXT,
+                    started_at    INTEGER,
+                    ended_at      INTEGER,
+                    duration_sec  INTEGER,
+                    sip_code      INTEGER,
+                    hangup_cause  TEXT,
+                    answered      INTEGER,
+                    recorded      INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, label, user) VALUES (?1, ?2, ?3)",
+                rusqlite::params!["old-account", "Office", "104"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO calls (call_id, remote_number) VALUES (?1, ?2)",
+                rusqlite::params!["old-call", "6666"],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let (forward_to, delay, forwarded_to, accounts, calls): (
+            String,
+            i64,
+            Option<String>,
+            i64,
+            i64,
+        ) = db
+            .with_conn(|conn| {
+                let forward_to: String = conn.query_row(
+                    "SELECT forward_to FROM accounts WHERE id = ?1",
+                    rusqlite::params!["old-account"],
+                    |r| r.get(0),
+                )?;
+                let delay: i64 = conn.query_row(
+                    "SELECT forward_delay_sec FROM accounts WHERE id = ?1",
+                    rusqlite::params!["old-account"],
+                    |r| r.get(0),
+                )?;
+                let forwarded_to: Option<String> = conn.query_row(
+                    "SELECT forwarded_to FROM calls WHERE call_id = ?1",
+                    rusqlite::params!["old-call"],
+                    |r| r.get(0),
+                )?;
+                let accounts: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+                let calls: i64 = conn.query_row("SELECT COUNT(*) FROM calls", [], |r| r.get(0))?;
+                Ok((forward_to, delay, forwarded_to, accounts, calls))
+            })
+            .unwrap();
+
+        assert_eq!(forward_to, "", "the new column starts empty");
+        assert_eq!(delay, 0, "the new column starts at once");
+        assert_eq!(
+            forwarded_to, None,
+            "a call that was written before the forwarding existed was not forwarded"
+        );
+        assert_eq!(accounts, 1, "the old account must survive");
+        assert_eq!(calls, 1, "the old call must survive");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,6 +8,8 @@
 //!   interoperability gap in rsipstack that has to be patched from
 //!   the outside.
 //! * [`endpoint`] — building an endpoint bound to one transport.
+//! * [`forward`] — the forwarding rule of an account: where its calls
+//!   go, and how long they ring first.
 //! * [`incoming`] — answering the requests that arrive on that
 //!   endpoint, the registrar's OPTIONS keepalive above all.
 //! * [`inspector`] — the message inspector: the digest patch, and the
@@ -31,6 +33,7 @@ pub mod blf;
 pub mod call;
 pub mod digest;
 pub mod endpoint;
+pub mod forward;
 pub mod incoming;
 pub mod inspector;
 pub mod message;
@@ -45,6 +48,7 @@ pub use blf::{BlfError, BlfEvent, BlfLamp, BlfManager};
 pub use call::{CallBus, CallError, CallManager, CallUpdate};
 pub use digest::DigestInterop;
 pub use endpoint::{USER_AGENT, build_endpoint, split_host_port};
+pub use forward::ForwardRule;
 pub use inspector::{PublicAddress, SessionInspector};
 pub use message::{MessageBus, MessageError, MessageManager, MessageUpdate};
 pub use registrar::{RegistrationManager, RegistrationTask};

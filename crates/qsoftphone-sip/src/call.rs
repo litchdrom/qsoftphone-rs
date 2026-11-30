@@ -396,6 +396,39 @@ impl CallManager {
             .get(account_id)
             .ok_or(CallError::NotRegistered)?;
 
+        CallManager::redirect_ringing(&session, call_id, target)?;
+        // The call is over **here**: the app is not in it any more, it
+        // moved it on. The peer will not say so — a moved call is not a
+        // call that was hung up — so the app says so itself, and the
+        // history gets the row.
+        session.end_the_call(
+            call_id,
+            TerminatedReason::UasOther(StatusCode::MovedTemporarily),
+        );
+        Ok(())
+    }
+
+    /// Forward a call that is still ringing.
+    ///
+    /// A `302 Moved Temporarily` (RFC 3261 §21.4): the caller is told
+    /// to try somewhere else, and where to try it is in the `Contact`.
+    /// The call is never answered — this is forwarding without
+    /// answering, and it is what a PBX does when a call is redirected.
+    ///
+    /// The target is a number or a SIP URI, and it is made into a URI
+    /// the same way a dialled number is: a bare number goes to the
+    /// account's registrar, so the call lands in the realm it came in
+    /// on.
+    ///
+    /// This is the one place the redirect is built, because there are
+    /// two ways to ask for it: the user presses **Forward** on the
+    /// incoming-call screen, or the account's rule sends the call on
+    /// its own.
+    pub(crate) fn redirect_ringing(
+        session: &AccountSession,
+        call_id: &str,
+        target: &str,
+    ) -> Result<(), CallError> {
         let (request, responder) = session.ringing_call(call_id).ok_or(CallError::NoSuchCall)?;
 
         let target_uri = normalise_sip_target(target, &session.account.registrar);
@@ -985,12 +1018,13 @@ fn auto_answer_delay(
     Some(std::time::Duration::from_secs(u64::from(config.delay_sec)))
 }
 
-/// Whether a call that answers itself may still be answered.
+/// Whether a call may still be acted on by itself.
 ///
-/// Only the `Early` state may: the user may have answered it, or
-/// declined it, in the meantime. A call that is answered twice is a
-/// call that is broken.
-fn may_answer_by_itself(state: &DialogState) -> bool {
+/// Only the `Early` state may: the call is still ringing. The user may
+/// have answered it, or declined it, in the meantime. A call that is
+/// answered twice is a call that is broken, and a call that was
+/// answered is not one to forward.
+fn may_act_while_ringing(state: &DialogState) -> bool {
     matches!(state, DialogState::Early(_, _))
 }
 
@@ -1004,7 +1038,7 @@ async fn answer_by_itself(session: &Arc<AccountSession>, call_id: &str) {
     let Some(dialog) = session.dialog(call_id) else {
         return;
     };
-    if !may_answer_by_itself(&dialog.state()) {
+    if !may_act_while_ringing(&dialog.state()) {
         // The user got there first.
         return;
     }
@@ -1014,6 +1048,40 @@ async fn answer_by_itself(session: &Arc<AccountSession>, call_id: &str) {
             call_id = %call_id,
             error = %e,
             "the call could not be answered by itself"
+        ),
+    }
+}
+
+/// Forward a call that is ringing, by the account's rule.
+///
+/// The rule says where the call goes; this is the answer to it. The
+/// call has to still be **ringing**: the user may have answered it, or
+/// declined it, in the meantime, and a call that was answered is not
+/// one to forward.
+async fn forward_by_itself(session: &Arc<AccountSession>, call_id: &str, target: &str) {
+    let Some(dialog) = session.dialog(call_id) else {
+        return;
+    };
+    if !may_act_while_ringing(&dialog.state()) {
+        // The user got there first.
+        return;
+    }
+    match CallManager::redirect_ringing(session, call_id, target) {
+        Ok(()) => {
+            info!(call_id = %call_id, target = %target, "the call was forwarded by the rule");
+            // The call is over **here**: the app is not in it any more,
+            // it moved it on. The peer will not say so — a moved call
+            // is not a call that was hung up — so the app says so
+            // itself, and the history gets the row.
+            session.end_the_call(
+                call_id,
+                TerminatedReason::UasOther(StatusCode::MovedTemporarily),
+            );
+        }
+        Err(e) => warn!(
+            call_id = %call_id,
+            error = %e,
+            "the call could not be forwarded by the rule"
         ),
     }
 }
@@ -1038,6 +1106,10 @@ pub async fn handle_incoming_invite(
     tx.send_trying().await.ok();
 
     let (state_sender, state_receiver) = session.dialog_layer.new_dialog_state_channel();
+    // A copy of the sender stays with the session: a call that is
+    // **forwarded** is over the moment the `302` goes out, and the
+    // session is what says so (`end_the_call`).
+    let states = state_sender.clone();
 
     // The Contact the **dialog** carries from now on — the one on every
     // in-dialog request: the REFER, the BYE, the DTMF `INFO`.
@@ -1059,6 +1131,10 @@ pub async fn handle_incoming_invite(
 
     let call_id = dialog.id().call_id.clone();
     session.remember(&call_id, dialog.clone());
+    // The state channel's sender stays with the session: a call that is
+    // **forwarded** is over the moment the `302` goes out, and the
+    // session is what says so (`end_the_call`).
+    session.remember_states(&call_id, states);
 
     // The INVITE and the transaction of the call, so that a `302
     // Moved Temporarily` can be sent while it is still ringing.
@@ -1117,6 +1193,29 @@ pub async fn handle_incoming_invite(
                 tokio::time::sleep(delay).await;
             }
             answer_by_itself(&session, &call_id).await;
+        });
+    }
+
+    // The forwarding rule.
+    //
+    // An account can say that everything that comes in goes somewhere
+    // else — at once, or after the call has rung for a while. The `302
+    // Moved Temporarily` is the way of saying it (RFC 3261 §21.4): the
+    // caller is told to try the target instead, and the call is never
+    // answered.
+    //
+    // The timer runs on the runtime, not on the interface thread (§3),
+    // the same way the auto answer's timer does — and the forward goes
+    // out only while the call is still ringing.
+    let rule = session.forward();
+    if rule.is_on() {
+        let session = session.clone();
+        let call_id = call_id.clone();
+        tokio::spawn(async move {
+            if !rule.delay.is_zero() {
+                tokio::time::sleep(rule.delay).await;
+            }
+            forward_by_itself(&session, &call_id, rule.number()).await;
         });
     }
 
@@ -1777,9 +1876,9 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_is_no_longer_ringing_is_not_answered_by_itself() {
+    fn a_call_that_is_no_longer_ringing_is_not_acted_on() {
         // The user answered it first — or declined it. Either way the
-        // auto answer must keep its hands off it.
+        // auto answer and the forward must keep their hands off it.
         let id = rsipstack::dialog::DialogId {
             call_id: "call-1@example.com".to_string(),
             local_tag: "local".to_string(),
@@ -1788,19 +1887,19 @@ mod tests {
         let response = rsipstack::sip::Response::default();
 
         assert!(
-            may_answer_by_itself(&DialogState::Early(id.clone(), response.clone())),
-            "a call that is still ringing may be answered by itself"
+            may_act_while_ringing(&DialogState::Early(id.clone(), response.clone())),
+            "a call that is still ringing may be acted on by itself"
         );
         assert!(
-            !may_answer_by_itself(&DialogState::Confirmed(id.clone(), response.clone())),
-            "a call that is already up must not be answered again"
+            !may_act_while_ringing(&DialogState::Confirmed(id.clone(), response.clone())),
+            "a call that is already up must not be acted on again"
         );
         assert!(
-            !may_answer_by_itself(&DialogState::Terminated(
+            !may_act_while_ringing(&DialogState::Terminated(
                 id,
                 rsipstack::dialog::dialog::TerminatedReason::UasDecline
             )),
-            "a call that was declined must not be answered"
+            "a call that was declined must not be acted on"
         );
     }
 

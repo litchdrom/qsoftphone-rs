@@ -18,13 +18,18 @@ use crate::storage::db::Db;
 /// both have to agree: a column read from the wrong place is an
 /// account's password in its label.
 ///
+/// A column that is added later is **appended** — the new ones are at
+/// the end, after `updated_at` — so that the indices of the old ones
+/// do not move under the reader that already knows them.
+///
 /// The `status_action` column is **not** in the list: the hook belongs
 /// to the status now, and to the status alone, so the column is left
 /// where it is and nothing reads it.
 const COLUMNS: &str = "id, label, registrar, user, password, transport, domain,
                         outbound_proxy, caller_id_header, dialed_number_header,
                         capture_headers, custom_headers, blf_extensions, blf_pickup_prefix,
-                        crm_preset_id, ringtone_file, status, created_at, updated_at";
+                        crm_preset_id, ringtone_file, status, created_at, updated_at,
+                        forward_to, forward_delay_sec";
 
 /// CRUD over the `accounts` table.
 pub struct AccountStore<'a> {
@@ -95,8 +100,9 @@ impl<'a> AccountStore<'a> {
                     (id, label, registrar, user, password, transport, domain,
                      outbound_proxy, caller_id_header, dialed_number_header,
                      capture_headers, custom_headers, blf_extensions, blf_pickup_prefix,
-                     crm_preset_id, ringtone_file, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     crm_preset_id, ringtone_file, status, created_at, updated_at,
+                     forward_to, forward_delay_sec)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                  ON CONFLICT(id) DO UPDATE SET
                     label                = excluded.label,
                     registrar            = excluded.registrar,
@@ -114,7 +120,9 @@ impl<'a> AccountStore<'a> {
                     crm_preset_id        = excluded.crm_preset_id,
                     ringtone_file        = excluded.ringtone_file,
                     status               = excluded.status,
-                    updated_at           = excluded.updated_at",
+                    updated_at           = excluded.updated_at,
+                    forward_to           = excluded.forward_to,
+                    forward_delay_sec    = excluded.forward_delay_sec",
                 params![
                     account.id,
                     account.label,
@@ -135,6 +143,8 @@ impl<'a> AccountStore<'a> {
                     status,
                     account.created_at,
                     account.updated_at,
+                    account.forward_to,
+                    account.forward_delay_sec,
                 ],
             )?;
             Ok(())
@@ -312,6 +322,11 @@ fn row_to_account(row: &Row<'_>) -> rusqlite::Result<Account> {
         status,
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
+        // The forwarding rule: the number the calls of this account go
+        // to, and how long they ring there first. Both are empty and
+        // zero on an account that has no rule.
+        forward_to: row.get(19)?,
+        forward_delay_sec: row.get(20)?,
     })
 }
 
@@ -623,5 +638,44 @@ mod tests {
             .unwrap();
         let labels: Vec<String> = store.list().unwrap().into_iter().map(|a| a.label).collect();
         assert_eq!(labels, vec!["Alpha", "zebra"]);
+    }
+
+    #[test]
+    fn the_forwarding_rule_survives_a_round_trip() {
+        // The rule is the user's own configuration: an account that
+        // loses it stops forwarding, and the user is told nothing.
+        let db = Db::open_in_memory().unwrap();
+        let store = AccountStore::new(&db);
+
+        let mut account = Account::new("Office", "example.com", "104", "", "udp");
+        account.forward_to = "200".to_string();
+        account.forward_delay_sec = 15;
+        store.upsert(&account).unwrap();
+
+        let fetched = store.get(&account.id).unwrap().unwrap();
+        assert_eq!(fetched.forward_to, "200");
+        assert_eq!(fetched.forward_delay_sec, 15);
+        assert_eq!(fetched.forward_target(), Some("200"));
+
+        // And it is there for every account in the list, too.
+        let listed = store.list().unwrap();
+        assert_eq!(listed[0].forward_to, "200");
+        assert_eq!(listed[0].forward_delay_sec, 15);
+    }
+
+    #[test]
+    fn an_account_with_no_forwarding_rule_keeps_none() {
+        // An account that was saved before the rule existed must open
+        // as it was: nothing is forwarded.
+        let db = Db::open_in_memory().unwrap();
+        let store = AccountStore::new(&db);
+
+        let account = Account::new("Office", "example.com", "104", "", "udp");
+        store.upsert(&account).unwrap();
+
+        let fetched = store.get(&account.id).unwrap().unwrap();
+        assert_eq!(fetched.forward_to, "");
+        assert_eq!(fetched.forward_delay_sec, 0);
+        assert_eq!(fetched.forward_target(), None);
     }
 }

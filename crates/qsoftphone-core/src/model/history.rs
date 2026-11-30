@@ -105,6 +105,14 @@ pub struct CallRecord {
     /// identify itself as `asterisk@host` while the number the customer
     /// dialled was 6666.
     pub dialed_number: String,
+    /// Where the call went, when it was forwarded.
+    ///
+    /// Empty = it was not forwarded. A call that was sent somewhere
+    /// else is still the caller's call — the caller is still the
+    /// remote party (§5.3) — but the number it was sent to is the
+    /// one thing the history cannot say otherwise, and a user who
+    /// asks "where did that call go?" has to be told.
+    pub forwarded_to: String,
     /// Epoch milliseconds.
     pub started_at: i64,
     /// Epoch milliseconds.
@@ -150,6 +158,8 @@ impl CallRecord {
             remote_uri,
             remote_name: remote_name.into(),
             dialed_number: String::new(),
+            // A call is not forwarded until something forwards it.
+            forwarded_to: String::new(),
             started_at,
             ended_at,
             duration_sec,
@@ -370,6 +380,14 @@ pub enum CallResult {
     Completed,
     /// An incoming call that was never answered.
     Missed,
+    /// The call was sent somewhere else instead of being answered
+    /// here.
+    ///
+    /// It is not a missed call: somebody took the call — the target
+    /// did — and the number it went to is in the row. The badge is
+    /// amber, so it is told apart from the red of a missed call at a
+    /// glance.
+    Forwarded,
     /// The local side hung up before the call was answered.
     Cancelled,
     /// The other side was busy.
@@ -388,6 +406,7 @@ impl CallResult {
         match self {
             CallResult::Completed => "OK",
             CallResult::Missed => "Missed",
+            CallResult::Forwarded => "Forwarded",
             CallResult::Cancelled => "Cancelled",
             CallResult::Busy => "Busy",
             CallResult::NoAnswer => "No answer",
@@ -406,6 +425,10 @@ impl CallResult {
         match self {
             CallResult::Completed => (61, 220, 151),
             CallResult::Missed => (231, 76, 60),
+            // Amber: the call went somewhere else, which is neither
+            // the green of a call that lasted nor the red of a call
+            // that was let ring.
+            CallResult::Forwarded => (245, 166, 35),
             CallResult::Busy | CallResult::Rejected | CallResult::Failed => (230, 162, 60),
             CallResult::Cancelled | CallResult::NoAnswer => (140, 140, 140),
         }
@@ -418,13 +441,23 @@ impl CallResult {
 /// The order matters and is the C++'s: a missed call is missed
 /// whatever else is true of it, an answered call that lasted is
 /// completed, and everything else is read off the SIP status code.
+///
+/// The **forwarded** call is checked before all of it: a call that was
+/// sent somewhere else was not missed, and it did not last here
+/// either. It is checked first because the forwarding is the fact the
+/// user knows — the server's `302` says where the call went, and that
+/// is what the row is about.
 pub fn classify_result(
     direction: Direction,
     sip_code: i32,
     duration_sec: i64,
     answered: bool,
     hangup_cause: &str,
+    forwarded: bool,
 ) -> CallResult {
+    if forwarded {
+        return CallResult::Forwarded;
+    }
     if direction == Direction::Missed {
         return CallResult::Missed;
     }
@@ -483,7 +516,21 @@ pub fn classify_result(
 /// The C++ has the capability — `CallHistory::recordMissed` — but
 /// never calls it, so its unanswered incoming calls are stored as
 /// plain "incoming" and classify as "cancelled".
-pub fn history_direction(direction: Direction, answered: bool, sip_code: i32) -> Direction {
+///
+/// A **forwarded** call keeps its direction: it was incoming, it was
+/// sent somewhere else, and it was not let ring to death here. The
+/// server answers a forwarding with a `302 Moved Temporarily`, and
+/// that is not a `603` — so without this the call would be counted
+/// as missed, and the number it went to would be thrown away.
+pub fn history_direction(
+    direction: Direction,
+    answered: bool,
+    sip_code: i32,
+    forwarded: bool,
+) -> Direction {
+    if forwarded {
+        return direction;
+    }
     if direction == Direction::Incoming && !answered && sip_code != 603 {
         return Direction::Missed;
     }
@@ -569,6 +616,25 @@ mod tests {
     }
 
     #[test]
+    fn a_new_record_is_not_forwarded() {
+        // A call is not forwarded until something forwards it, and the
+        // row says so by being empty.
+        let record = CallRecord::from_incoming(
+            "acct-1",
+            "call-6",
+            "sip:6666@host",
+            "6666",
+            "Alice",
+            1_000,
+            2_000,
+            200,
+            "Normal",
+            true,
+        );
+        assert_eq!(record.forwarded_to, "");
+    }
+
+    #[test]
     fn redial_uses_the_dialled_number_not_the_remote_party() {
         // §5.1. A DID-forwarded call: the remote party is the PBX
         // that forwarded it, and redialing the PBX is not what the
@@ -644,56 +710,91 @@ mod tests {
     fn the_result_classification_follows_the_cpp() {
         // The port of `HistoryModel::classifyResult`, case by case.
         assert_eq!(
-            classify_result(Direction::Missed, 0, 0, false, ""),
+            classify_result(Direction::Missed, 0, 0, false, "", false),
             CallResult::Missed
         );
         assert_eq!(
-            classify_result(Direction::Incoming, 200, 30, true, "Normal"),
+            classify_result(Direction::Incoming, 200, 30, true, "Normal", false),
             CallResult::Completed
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 0, 0, false, "USER"),
+            classify_result(Direction::Outgoing, 0, 0, false, "USER", false),
             CallResult::Cancelled
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 0, 0, false, "local"),
+            classify_result(Direction::Outgoing, 0, 0, false, "local", false),
             CallResult::Cancelled
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 486, 0, false, "Busy"),
+            classify_result(Direction::Outgoing, 486, 0, false, "Busy", false),
             CallResult::Busy
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 480, 0, false, ""),
+            classify_result(Direction::Outgoing, 480, 0, false, "", false),
             CallResult::Busy
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 487, 0, false, ""),
+            classify_result(Direction::Outgoing, 487, 0, false, "", false),
             CallResult::Cancelled
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 408, 0, false, ""),
+            classify_result(Direction::Outgoing, 408, 0, false, "", false),
             CallResult::NoAnswer
         );
         for code in [401, 403, 407, 603] {
             assert_eq!(
-                classify_result(Direction::Outgoing, code, 0, false, ""),
+                classify_result(Direction::Outgoing, code, 0, false, "", false),
                 CallResult::Rejected,
                 "code {code}"
             );
         }
         assert_eq!(
-            classify_result(Direction::Outgoing, 500, 0, false, ""),
+            classify_result(Direction::Outgoing, 500, 0, false, "", false),
             CallResult::Failed
         );
         assert_eq!(
-            classify_result(Direction::Outgoing, 404, 0, false, ""),
+            classify_result(Direction::Outgoing, 404, 0, false, "", false),
             CallResult::Failed
         );
         // An outgoing call that never connected and never got a code.
         assert_eq!(
-            classify_result(Direction::Outgoing, 200, 0, false, ""),
+            classify_result(Direction::Outgoing, 200, 0, false, "", false),
             CallResult::Failed
+        );
+    }
+
+    #[test]
+    fn a_forwarded_call_is_not_a_missed_call() {
+        // The server answers a forwarding with a 302 Moved
+        // Temporarily, and the call was never answered here. It is
+        // not a missed call: it went somewhere on purpose.
+        assert_eq!(
+            classify_result(Direction::Incoming, 302, 0, false, "", true),
+            CallResult::Forwarded
+        );
+        // Even a call that was already stored as missed is forwarded
+        // first — the forwarding is the fact the user knows.
+        assert_eq!(
+            classify_result(Direction::Missed, 302, 0, false, "", true),
+            CallResult::Forwarded
+        );
+        // And a call that rang for a while before it went is still
+        // forwarded, not completed.
+        assert_eq!(
+            classify_result(Direction::Incoming, 302, 15, false, "", true),
+            CallResult::Forwarded
+        );
+    }
+
+    #[test]
+    fn the_forwarded_badge_is_its_own() {
+        // The legend above the list uses this too, so the key and the
+        // rows cannot drift apart.
+        assert_eq!(CallResult::Forwarded.label(), "Forwarded");
+        assert_ne!(
+            CallResult::Forwarded.color(),
+            CallResult::Missed.color(),
+            "a forwarded call is drawn like a missed one"
         );
     }
 
@@ -701,22 +802,39 @@ mod tests {
     fn an_unanswered_incoming_call_is_missed_but_a_decline_is_not() {
         // The caller rang, nobody picked up → missed.
         assert_eq!(
-            history_direction(Direction::Incoming, false, 0),
+            history_direction(Direction::Incoming, false, 0, false),
             Direction::Missed
         );
         // We declined it — the user was there and said no.
         assert_eq!(
-            history_direction(Direction::Incoming, false, 603),
+            history_direction(Direction::Incoming, false, 603, false),
             Direction::Incoming
         );
         // An answered call is never missed.
         assert_eq!(
-            history_direction(Direction::Incoming, true, 200),
+            history_direction(Direction::Incoming, true, 200, false),
             Direction::Incoming
         );
         // An outgoing call is never missed.
         assert_eq!(
-            history_direction(Direction::Outgoing, false, 0),
+            history_direction(Direction::Outgoing, false, 0, false),
+            Direction::Outgoing
+        );
+    }
+
+    #[test]
+    fn a_forwarded_call_keeps_its_direction() {
+        // The bug this fixes: a forwarded call is answered by the
+        // server with a 302, which is not a 603 — so it used to be
+        // stored as a missed call, and the missed count went up for a
+        // call that was never let ring to death.
+        assert_eq!(
+            history_direction(Direction::Incoming, false, 302, true),
+            Direction::Incoming
+        );
+        // An outgoing call that was forwarded keeps its direction too.
+        assert_eq!(
+            history_direction(Direction::Outgoing, false, 302, true),
             Direction::Outgoing
         );
     }
