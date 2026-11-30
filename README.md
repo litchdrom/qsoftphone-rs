@@ -418,6 +418,12 @@ rsipstack's own `make_request`, the messages are stored with the
 is still **324** package names, and the lock file is still **600**
 entries — unchanged since the tray.
 
+**M6.35 added no package.** The `message-summary` subscription is built
+the same way the Busy Lamp Field's is — on rsipstack's own
+`make_request` — the document is read by hand, and the indicator is
+egui. The Windows tree is still **324** package names, and the lock file
+is still **600** entries.
+
 ### Deviations from the brief's pins
 
 * `rusqlite = "0.41"` — the brief said "0.3x"; 0.41 is the current
@@ -7164,6 +7170,184 @@ way.
 
 ---
 
+## M6.35 — The message summary
+
+*"It's would be nice to have text messages in softphone with SIP SIMPLE."*
+
+M6.34 made the messages themselves. This is the other half of the
+sentence — **SIP SIMPLE**: the part that says *there is something
+waiting* without the user having to look at the Messages page.
+
+There are two ways to be told, and a server may use either:
+
+| | what it is | what it says |
+|---|---|---|
+| **the subscription** | RFC 3428 §4 — `SUBSCRIBE` to the `message-summary` event package, and a `NOTIFY` with a `simple-message-summary` document | how many |
+| **the header** | RFC 3840 — `Messages-Waiting: yes` on the `200 OK` to the `REGISTER` | that something is waiting |
+
+The subscription is the one that counts; the header is the one that
+needs nothing at all. **Both** are read, and both say the same thing to
+the interface.
+
+### What happens
+
+The subscription is made **after the registration succeeds**, because a
+server that does not know the account cannot serve a summary for it:
+
+```text
+SUBSCRIBE sip:104@193.178.169.164:5161 SIP/2.0
+Event: message-summary
+Accept: application/simple-message-summary+xml, application/simple-message-summary
+Expires: 3600
+Contact: sip:104@181.28.198.57:5060
+```
+
+It is built by hand, on the same template as the Busy Lamp Field's
+subscription ([`crates/qsoftphone-sip/src/summary.rs`]): rsipstack 0.7.9
+has no out-of-dialog SUBSCRIBE of its own. The digest is answered the
+same way — the same Call-ID, a new CSeq, a new branch — and the
+subscription is **refreshed** before it expires, because a subscription
+that is not refreshed ends, and a count that stopped being refreshed is a
+count that stopped being true.
+
+The `NOTIFY` is answered `200 OK` **before** the document is read, and
+the document is the one of RFC 3428 §4.3:
+
+```xml
+<simple-message-summary xmlns="urn:ietf:params:xml:ns:simple-message-summary">
+  <count>3</count>
+  <urgent-count>1</urgent-count>
+  <deleted-count>0</deleted-count>
+  <message waiting="true">sip:alice@example.com</message>
+</simple-message-summary>
+```
+
+The **panel** says it where the user is looking — above the lamps,
+because the lamps are about other people and this is about us:
+
+```text
+MESSAGES
+●  1  104   3 waiting
+```
+
+and the **Messages page** says the whole of it: *The server says 3
+messages are waiting.*
+
+### The two counts are not the same count
+
+The header says **that** something is waiting; the subscription says
+**how many**. So the two are not allowed to fight:
+
+* a header that says **no** takes the indicator away, whatever the count
+  was — the server has said there is nothing waiting;
+* a header that says **yes** does **not** erase the count the
+  subscription gave — the header carries no count, and a count of zero
+  from it means *no count*, not *no messages*.
+
+### The document is read by hand
+
+The XML document is read by hand, in the core
+([`qsoftphone_core::sip::summary`]) — a namespace is not a name, and the
+tags that matter are the ones the RFC names. The other shape is read
+too: RFC 3842's header form (`Messages-Waiting:` and `Voice-Message:` in
+the body), which the stack parses.
+
+One trap is worth naming: **`<urgent-count>` is not `<count>`**. A
+reader that looks for "count" and takes what follows reads the urgent
+count and calls it the count. The tag is read to its end, so the two
+cannot be confused.
+
+### The Accept names two types
+
+This is the one place where the RFC and the server disagree, and the
+disagreement was worth reading the server's source for.
+
+RFC 3428 §4.3 names the document `application/simple-message-summary+xml`.
+Asterisk registers its body generator under
+`application/simple-message-summary` — **without** the `+xml` — and it
+looks the type up with an exact comparison:
+
+```c
+/* res_pjsip_pubsub.c */
+if (!strcmp(gen->type, type) && !strcmp(gen->subtype, subtype)) {
+```
+
+So a subscription that asks only for the RFC's type finds no generator,
+and Asterisk answers `489 Bad Event`. The `Accept` header therefore
+names **both**, in one header, which is legal and which Asterisk takes
+one value at a time:
+
+```text
+Accept: application/simple-message-summary+xml, application/simple-message-summary
+```
+
+The RFC's type is offered first, and Asterisk's own type is the one
+that is used. The change is visible from the outside: the same
+subscription against the same server answered `489 Bad Event` before and
+answers `404 Not Found` now — which is a different code, in a different
+place, and the right one to be in.
+
+### What is proved, and how
+
+* **The subscription asks for the right thing.** Over a real UDP socket
+  (`crates/qsoftphone-sip/tests/summary.rs`): the peer sees
+  `SUBSCRIBE sip:104@…` with `Event: message-summary`, both types in the
+  `Accept`, `Expires: 3600` and a `Contact` the server can answer to.
+* **The summary is read from the notification.** The peer answers the
+  subscription `202 Accepted`, sends a `NOTIFY` with the document of
+  RFC 3428 §4.3, and the app answers it `200 OK` and publishes the
+  count: `3`, and `1` urgent.
+* **A summary of somebody else is not published.** A `NOTIFY` on a
+  dialog of its own is not our count, and it does not become one.
+* **The header is read.** `Messages-Waiting: yes;voice=2` on a
+  `REGISTER` answer says that something is waiting; a `REGISTER` answer
+  without the header says nothing at all.
+* **The four app tests.** The panel says how many are waiting; the
+  Messages page says the same in a sentence; a server that says *no*
+  takes the indicator away; and a header without a count does not erase
+  the count.
+* **Against the user's own Asterisk 22.8.0** at `193.178.169.164:5161`:
+  the app sent the `SUBSCRIBE`, the PBX answered `401 Unauthorized` with
+  `realm="asterisk"`, the retry went out on the same Call-ID with the
+  digest and CSeq 2 — and the PBX answered **`404 Not Found`**.
+
+### What the 404 means
+
+It is the PBX's answer, and it is Asterisk's own code for it. In
+`res_pjsip_mwi.c`:
+
+```c
+aor = find_aor_for_resource(endpoint, resource);
+if (!aor) {
+    ast_debug(1, "Unable to locate aor %s. MWI subscription failed.\n", resource);
+    return 404;
+}
+
+if (ast_strlen_zero(aor->mailboxes)) {
+    ast_debug(1, "AOR %s has no configured mailboxes. MWI subscription failed.\n", resource);
+    return 404;
+}
+```
+
+The MWI of Asterisk is **voicemail**: the count is the count of a
+**mailbox**, and an AoR with no `mailboxes` in `pjsip.conf` has nothing
+to report and cannot be asked. The same is true of the `Messages-Waiting`
+header — the registrar sends it when the account has a mailbox, and the
+user's registrar sends no such header at all.
+
+So the app's side is complete and the server's side is the user's: a
+`mailboxes` on the AoR, and the two modules that serve the package
+(`res_pjsip_mwi` and `res_pjsip_mwi_body_generator`).
+
+### The dependency cost: nothing
+
+No new package: the subscription is built on rsipstack's own
+`make_request`, the document is read by hand, and the panel is egui.
+The Windows tree is still **324** package names, and the lock file is
+still **600** entries.
+
+---
+
 ## Policy decisions
 
 Taken from the brief, recorded here so they are not re-litigated:
@@ -7244,6 +7428,7 @@ Taken from the brief, recorded here so they are not re-litigated:
 | **M6.32** | The **call bar**: a call that comes in while the app is in the tray is said in a small window of its own — the caller, the number, the account, **Answer** and **Decline** — in the bottom right above the tray; answering brings the main window up, declining leaves the app in the tray, and the tray's tooltip names the caller | **done** |
 | **M6.33** | The **tray click** and the **minimized window**: a **left** click on the tray icon brings the window back and nothing else comes up, the menu (**Show**, **Hide**, **Quit**) is on the **right** click, and a call that comes in while the window is **minimized** opens the call bar as well | **done** |
 | **M6.34** | The **text messages**: the SIP `MESSAGE` of RFC 3428 in and out — a **Messages** page with the conversations, the open conversation, the composer and the unread count, the requests built by hand with the digest retry, the `200 OK` answered before the text is read, and a message that did not go out **said so** on the status line with the text left in the composer | **done** |
+| **M6.35** | The **message summary**: the SIP SIMPLE half — the `message-summary` subscription of RFC 3428 with the `simple-message-summary` document read by hand, the `Messages-Waiting` header of RFC 3840 on the `REGISTER` answer, and a **messages are waiting** indicator in the panel and on the Messages page | **done** |
 | M6 | Settings & polish: accounts UI, transport selection, SIP domain, outbound proxy, ringtone, the feature codes of §5.9 | the ringtone is done in M6.1 and M6.2 |
 
 One milestone at a time; M3 does not start before M2 works end to end.
@@ -7307,7 +7492,7 @@ player lands.
 **Verified in this repository:**
 
 * `cargo build --workspace` succeeds (rustc 1.98.1, MSVC).
-* `cargo test --workspace` — 706 tests, all passing.
+* `cargo test --workspace` — 726 tests, all passing.
 * `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 * `cargo fmt --all --check` is clean.
 * `--smoke` starts the app, creates the directories, the log file and
@@ -7365,6 +7550,20 @@ player lands.
   log says `a message came in peer=6666`; the Messages page showed the
   conversation **Alice (6666)** with the message under it, and the tab
   badge read **Messages (1)**.
+* **The message summary subscription goes out, with the digest.** Against
+  the user's own Asterisk 22.8.0: `SUBSCRIBE sip:104@193.178.169.164:5161`
+  with `Event: message-summary`, both types in the `Accept`,
+  `Expires: 3600` and the public `Contact`; the PBX answered `401
+  Unauthorized` with `realm="asterisk"`; the retry went out on the same
+  Call-ID with the digest and CSeq 2.
+* **The `simple-message-summary` document is read over a real socket.** The
+  peer answers the subscription `202 Accepted`, sends a `NOTIFY` with the
+  document of RFC 3428 §4.3, and the app answers it `200 OK` and
+  publishes the count — `3`, and `1` urgent. A `NOTIFY` on a dialog of
+  its own is not published.
+* **The `Messages-Waiting` header is read.** `Messages-Waiting: yes;voice=2`
+  on a `REGISTER` answer says that something is waiting; a `REGISTER`
+  answer without the header says nothing.
 * Account CRUD round-trips through SQLite, including the policy block.
 * The config file loads, saves and round-trips; a malformed file is an
   error, not a silent reset.
@@ -7969,11 +8168,29 @@ player lands.
   has. Nothing in the app can change that; what it takes is a
   `MessageSend` target the PBX can resolve, or a `rewrite_contact` on the
   endpoint that points at the app.
-* **The SIP SIMPLE half is not in M6.34.** The `message-summary`
-  subscription of RFC 3428 and the `Messages-Waiting` header of RFC 3840
-  — the *"messages are waiting"* light on the PBX — are **M6.35**. The
-  PBX says it can serve them: the `NOTIFY` it sends carries
-  `Allow-Events: message-summary, presence, dialog, refer`.
+* **The message summary has not been seen served by the user's PBX.** The
+  app's side is complete and proved: the `message-summary` subscription
+  goes out after the registration, the digest is answered on the same
+  Call-ID, the `simple-message-summary` document is read over a real
+  socket, the `Messages-Waiting` header is read, and the indicator is on
+  the panel and on the Messages page. What the user's own Asterisk
+  answers is **`404 Not Found`** — and in Asterisk's own code
+  (`res_pjsip_mwi.c`, `mwi_new_subscribe`) that is the answer for an AoR
+  that has **no `mailboxes` configured**, or for an AoR the server does
+  not have. The MWI of Asterisk is the count of a **mailbox**: an
+  account with no mailbox has nothing to report and cannot be asked.
+  The same is true of the header — the registrar sends
+  `Messages-Waiting` when the account has a mailbox, and this one sends
+  no such header at all. What is wanted from the user's side is a
+  `mailboxes` on the AoR and the two modules that serve the package
+  (`res_pjsip_mwi` and `res_pjsip_mwi_body_generator`).
+* **The `Accept` of the summary subscription is the server's type as well
+  as the RFC's.** Asterisk registers its body generator under
+  `application/simple-message-summary` and compares it **exactly**, so a
+  subscription that asks only for the RFC's `+xml` type finds no
+  generator and is answered `489 Bad Event`. Both are named now, and the
+  server's answer changed from `489` to `404` — a different code, in a
+  different place, and the right one to be in.
 
 * **The custom headers have not been seen on a real PBX.** The headers
   are proved on the wire against the peer in this repository — the

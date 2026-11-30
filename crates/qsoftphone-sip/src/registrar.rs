@@ -288,6 +288,11 @@ async fn run_registration_inner(
     // same handle the call bus uses: one window, one wake.
     let wake = buses.calls.wake();
 
+    // The bus the messages travel on. It is kept here because the
+    // registrar is what hears the `Messages-Waiting` header and what
+    // starts the message summary subscription.
+    let messages = buses.messages.clone();
+
     // The inspector does two jobs: it patches the RFC 7616 algorithm
     // spelling, and it notes the public address the registrar reports
     // — the address the Contact of an INVITE has to name.
@@ -396,6 +401,9 @@ async fn run_registration_inner(
     send(&sender, &wake, &account, RegistrationState::Registering);
 
     let mut failures: u32 = 0;
+    // The message summary subscription is made once: it has its own
+    // lifetime and its own refresh.
+    let mut summary_started = false;
     loop {
         match registration
             .register(uri.clone(), Some(DEFAULT_EXPIRES))
@@ -411,6 +419,37 @@ async fn run_registration_inner(
                     &account,
                     RegistrationState::Registered { expires },
                 );
+
+                // RFC 3840: the registrar says on its `REGISTER` answer
+                // that messages are waiting. It says **that** and not how
+                // many — the count comes with the subscription.
+                if let Some(waiting) = crate::summary::messages_waiting_of(&response) {
+                    messages.publish(crate::message::MessageUpdate::Waiting {
+                        account_id: account.id.clone(),
+                        waiting,
+                        count: 0,
+                        urgent: 0,
+                    });
+                }
+
+                // RFC 3428 §4: the message summary subscription. It is
+                // made **after** the registration, because a server that
+                // does not know the account cannot serve a summary for
+                // it.
+                if !summary_started {
+                    summary_started = true;
+                    let session = session.clone();
+                    let bus = messages.clone();
+                    tokio::spawn(async move {
+                        match crate::summary::subscribe(session.clone()).await {
+                            Ok(()) => crate::summary::refresh_loop(session, bus).await,
+                            Err(e) => warn!(
+                                error = %e,
+                                "the message summary could not be subscribed to"
+                            ),
+                        }
+                    });
+                }
             }
             Ok(response) => {
                 failures += 1;

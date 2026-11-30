@@ -19,6 +19,8 @@
 //! * [`session`] — one account's endpoint and the dialogs on it.
 //! * [`state`] — what the UI needs to know about an account's
 //!   registration.
+//! * [`summary`] — the message summary: the SIP SIMPLE half, the
+//!   `message-summary` subscription and the `Messages-Waiting` header.
 //! * [`transfer`] — §5.6: the progress of a transfer, and the
 //!   consultation an attended transfer points at.
 //!
@@ -36,6 +38,7 @@ pub mod registrar;
 pub mod sdp;
 pub mod session;
 pub mod state;
+pub mod summary;
 pub mod transfer;
 
 pub use blf::{BlfError, BlfEvent, BlfLamp, BlfManager};
@@ -48,6 +51,7 @@ pub use registrar::{RegistrationManager, RegistrationTask};
 pub use sdp::{answer_sdp, choose_format, dtmf_relay_body, offer_sdp, offered_formats};
 pub use session::{AccountSession, SessionRegistry};
 pub use state::{RegistrationEvent, RegistrationState};
+pub use summary::{SummaryError, SummarySubscription};
 pub use transfer::{TransferUpdate, consultation_of, refer_progress};
 
 // The two types an application needs to build a session of its own.

@@ -7,6 +7,7 @@ pub mod blf;
 pub mod custom_headers;
 pub mod identity;
 pub mod refer;
+pub mod summary;
 pub mod uri;
 
 pub use blf::{BlfState, DialogInfo, DialogState, Tracker};
@@ -16,4 +17,5 @@ pub use refer::{
     Consultation, ReferRequest, TransferMode, attended_transfer, blind_transfer, refer_to_attended,
     refer_to_blind, replaces_dialog_id, replaces_header,
 };
+pub use summary::{WaitingMessages, parse_simple_message_summary};
 pub use uri::{normalise_sip_target, sip_uri_user_part};

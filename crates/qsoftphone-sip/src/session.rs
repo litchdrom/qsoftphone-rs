@@ -26,6 +26,7 @@ use qsoftphone_media::{MediaConfig, MediaSession};
 
 use crate::blf::{BlfEvent, BlfLamp, BlfSubscription};
 use crate::inspector::PublicAddress;
+use crate::summary::SummarySubscription;
 
 /// One account's SIP session.
 pub struct AccountSession {
@@ -97,6 +98,14 @@ pub struct AccountSession {
     /// this session's endpoint, and it has to be matched to the
     /// subscription it belongs to — by its Call-ID.
     blf: Mutex<HashMap<String, BlfSubscription>>,
+    /// The message summary subscription of this account.
+    ///
+    /// There is one of them: the subscription is for **our own** address
+    /// of record, and it says how many messages are waiting for us. It
+    /// lives here for the same reason the Busy Lamp Field's do — the
+    /// `NOTIFY` that updates it arrives on this session's endpoint and has
+    /// to be matched to it, by its Call-ID.
+    summary: Mutex<Option<SummarySubscription>>,
 }
 
 impl AccountSession {
@@ -123,6 +132,7 @@ impl AccountSession {
             media_config,
             auto_answer,
             blf: Mutex::new(HashMap::new()),
+            summary: Mutex::new(None),
         })
     }
 
@@ -428,6 +438,59 @@ impl AccountSession {
             handle.cseq,
             handle.from_tag.clone(),
             handle.to_tag.clone(),
+        ))
+    }
+
+    /// Remember the message summary subscription.
+    pub fn remember_summary(&self, subscription: SummarySubscription) {
+        *self.summary.lock().expect("summary lock") = Some(subscription);
+    }
+
+    /// The subscription a `NOTIFY` belongs to.
+    ///
+    /// The Call-ID is what the two have in common: the server sends the
+    /// `NOTIFY` on the dialog the SUBSCRIBE created.
+    pub fn summary_by_call_id(&self, call_id: &str) -> Option<SummarySubscription> {
+        let summary = self.summary.lock().expect("summary lock");
+        summary
+            .as_ref()
+            .filter(|subscription| subscription.call_id == call_id)
+            .cloned()
+    }
+
+    /// Remember the tag the server put on its `To`.
+    ///
+    /// The refresh is an in-dialog SUBSCRIBE, and it has to carry the
+    /// tags of the dialog it belongs to.
+    pub fn set_summary_to_tag(&self, call_id: &str, tag: &str) {
+        let mut summary = self.summary.lock().expect("summary lock");
+        if let Some(subscription) = summary.as_mut() {
+            if subscription.call_id == call_id {
+                subscription.to_tag = tag.to_string();
+            }
+        }
+    }
+
+    /// Remember the CSeq of the last SUBSCRIBE that was sent.
+    pub fn set_summary_cseq(&self, call_id: &str, cseq: u32) {
+        let mut summary = self.summary.lock().expect("summary lock");
+        if let Some(subscription) = summary.as_mut() {
+            if subscription.call_id == call_id {
+                subscription.cseq = cseq;
+            }
+        }
+    }
+
+    /// The Call-ID, the CSeq and the two tags of the subscription, for
+    /// the refresh.
+    pub fn summary_refresh_of(&self) -> Option<(String, u32, String, String)> {
+        let summary = self.summary.lock().expect("summary lock");
+        let subscription = summary.as_ref()?;
+        Some((
+            subscription.call_id.clone(),
+            subscription.cseq,
+            subscription.from_tag.clone(),
+            subscription.to_tag.clone(),
         ))
     }
 }

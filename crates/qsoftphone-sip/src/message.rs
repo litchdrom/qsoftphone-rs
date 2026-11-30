@@ -97,6 +97,24 @@ pub enum MessageUpdate {
         /// Why it did not go out.
         reason: String,
     },
+    /// The server says how many messages are waiting.
+    ///
+    /// This is the SIP SIMPLE half: the `message-summary` subscription
+    /// (RFC 3428 §4) and the `Messages-Waiting` header (RFC 3840). It
+    /// says that something is waiting without the user having to ask.
+    Waiting {
+        /// The account the messages are waiting for.
+        account_id: String,
+        /// Whether anything is waiting at all.
+        waiting: bool,
+        /// How many, when the server said.
+        ///
+        /// The `Messages-Waiting` header says only *that* something is
+        /// waiting, and the count is then zero.
+        count: i32,
+        /// How many of them are urgent.
+        urgent: i32,
+    },
 }
 
 /// The channel the messages travel over.

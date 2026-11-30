@@ -9,6 +9,7 @@
 //! | `OPTIONS` | `200 OK`. The registrar's keepalive. |
 //! | `INVITE` (no To tag) | A new call: `180 Ringing` right away (§5.4), then the call layer takes over. |
 //! | `MESSAGE` (no To tag) | A text message: `200 OK`, and the text is published for the interface. |
+//! | `NOTIFY` (our subscription) | A Busy Lamp Field state, or a message summary: `200 OK`, and the document is read. |
 //! | anything with a To tag | An in-dialog request — the `BYE`, the DTMF `INFO`, a re-INVITE. It goes to the dialog it belongs to. |
 //! | anything else | `501 Not Implemented`. A status code beats a timeout. |
 //!
@@ -91,6 +92,17 @@ fn is_blf_notify(session: &AccountSession, request: &Request) -> bool {
     session.blf_by_call_id(call_id.value()).is_some()
 }
 
+/// Whether a `NOTIFY` belongs to our message summary subscription.
+///
+/// The same rule as the Busy Lamp Field's: the Call-ID of the
+/// subscription is what the `NOTIFY` comes back on.
+fn is_summary_notify(session: &AccountSession, request: &Request) -> bool {
+    let Ok(call_id) = request.call_id_header() else {
+        return false;
+    };
+    session.summary_by_call_id(call_id.value()).is_some()
+}
+
 /// Answer the requests that arrive on the endpoint, until the token is
 /// cancelled.
 pub async fn serve(
@@ -122,6 +134,22 @@ pub async fn serve(
         if request.method == Method::Notify && is_blf_notify(&session, &request) {
             if let Err(e) = crate::blf::handle_notify(session.clone(), transaction).await {
                 warn!(error = %e, "the Busy Lamp Field state could not be read");
+            }
+            continue;
+        }
+
+        // A `NOTIFY` on our message summary subscription.
+        //
+        // It is checked here for the same reason the Busy Lamp Field's
+        // is: a NOTIFY in a subscription dialog carries a To tag, so it
+        // would be routed to the call layer — which has no dialog for it
+        // and would answer `481`, and a subscription whose NOTIFYs are
+        // refused is a subscription the server gives up on.
+        if request.method == Method::Notify && is_summary_notify(&session, &request) {
+            if let Err(e) =
+                crate::summary::handle_summary_notify(session.clone(), transaction, &messages).await
+            {
+                warn!(error = %e, "the message summary could not be read");
             }
             continue;
         }

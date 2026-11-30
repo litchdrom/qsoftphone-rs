@@ -28,6 +28,7 @@ use qsoftphone_core::paths::AppPaths;
 use qsoftphone_core::sip::blf::BlfState;
 use qsoftphone_core::sip::custom_headers::is_valid_name;
 use qsoftphone_core::sip::refer::TransferProgress;
+use qsoftphone_core::sip::summary::WaitingMessages;
 use qsoftphone_core::sip::uri::sip_uri_user_part;
 use qsoftphone_core::storage::{AccountStore, Db};
 use qsoftphone_core::wake::Wake;
@@ -120,6 +121,13 @@ pub struct QSoftphoneApp {
     message_text: String,
     /// The number a new conversation is written to.
     message_to: String,
+    /// What the server says is waiting, per account.
+    ///
+    /// This is the SIP SIMPLE half of the messages: the
+    /// `message-summary` subscription (RFC 3428 §4) and the
+    /// `Messages-Waiting` header (RFC 3840). It says that something is
+    /// waiting without the user having to look at the Messages page.
+    message_waiting: HashMap<String, WaitingMessages>,
     /// What the UI shows about each call, keyed by SIP Call-ID.
     call_views: HashMap<String, CallView>,
     /// The calls in the order they arrived.
@@ -739,6 +747,7 @@ impl QSoftphoneApp {
             message_peer: None,
             message_text: String::new(),
             message_to: String::new(),
+            message_waiting: HashMap::new(),
             call_views: HashMap::new(),
             call_order: Vec::new(),
             active_call_id: None,
@@ -1602,6 +1611,14 @@ impl QSoftphoneApp {
                 qsoftphone_sip::MessageUpdate::Failed { peer, reason, .. } => {
                     self.report_a_failed_message(&peer, &reason);
                 }
+                qsoftphone_sip::MessageUpdate::Waiting {
+                    account_id,
+                    waiting,
+                    count,
+                    urgent,
+                } => {
+                    self.take_the_waiting_messages(&account_id, waiting, count, urgent);
+                }
             }
         }
 
@@ -1668,6 +1685,49 @@ impl QSoftphoneApp {
     /// to be able to send it again.
     fn report_a_failed_message(&mut self, peer: &str, reason: &str) {
         self.status = format!("The message to {peer} did not go out: {reason}");
+    }
+
+    /// Take what the server says is waiting.
+    ///
+    /// The count comes from the `message-summary` subscription, and the
+    /// `Messages-Waiting` header says only **that** something is
+    /// waiting — so a count of zero from the header does not erase a
+    /// count the subscription gave, and a header that says *no* takes
+    /// the indicator away.
+    fn take_the_waiting_messages(
+        &mut self,
+        account_id: &str,
+        waiting: bool,
+        count: i32,
+        urgent: i32,
+    ) {
+        if !waiting {
+            // The server says there is nothing waiting: the indicator
+            // goes away, whatever the last count was.
+            self.message_waiting.remove(account_id);
+            return;
+        }
+        let known = self.message_waiting.get(account_id);
+        let count = if count > 0 {
+            count
+        } else {
+            known.map_or(0, |state| state.count)
+        };
+        let urgent = if urgent > 0 {
+            urgent
+        } else {
+            known.map_or(0, |state| state.urgent)
+        };
+        self.message_waiting.insert(
+            account_id.to_string(),
+            WaitingMessages {
+                waiting: true,
+                count,
+                urgent,
+                deleted: 0,
+                messages: Vec::new(),
+            },
+        );
     }
 
     /// Send the text in the composer.
@@ -3815,6 +3875,11 @@ impl QSoftphoneApp {
                     }
                 });
 
+                // The messages that are waiting for **us** — above the
+                // lamps, because they are about this account and the
+                // lamps are about other people.
+                self.draw_waiting_panel(ui);
+
                 // The Busy Lamp Field, **below the accounts**: the lamps
                 // of the extensions this account watches.
                 //
@@ -4509,6 +4574,25 @@ impl QSoftphoneApp {
     /// peer they are with, and the peer is what the user recognises.
     /// The composer is at the bottom, and **Enter** sends.
     fn draw_messages(&mut self, ui: &mut egui::Ui) {
+        // What the server says is waiting.
+        //
+        // This is the SIP SIMPLE half of the messages: the server tells
+        // the app that something is waiting, and the page says so. The
+        // count comes from the `message-summary` subscription; the
+        // `Messages-Waiting` header says only **that** something is
+        // waiting.
+        let waiting = self
+            .selected_account()
+            .and_then(|account| self.message_waiting.get(&account.id))
+            .filter(|state| state.waiting)
+            .cloned();
+        if let Some(state) = waiting {
+            ui.colored_label(
+                egui::Color32::from_rgb(216, 166, 48),
+                waiting_sentence(&state),
+            );
+        }
+
         // The conversations.
         egui::Panel::left("conversations")
             .resizable(true)
@@ -5828,6 +5912,57 @@ impl QSoftphoneApp {
         );
     }
 
+    /// The messages that are waiting, per account.
+    ///
+    /// This is the SIP SIMPLE half of the messages: the server tells
+    /// the app that something is waiting (RFC 3428 §4, RFC 3840), and
+    /// the panel says so **where the user is looking** — the lamps
+    /// below it are about other people, and this is about us.
+    ///
+    /// The section is only there when there is something to say. A panel
+    /// that says "nothing is waiting" all day is noise.
+    fn draw_waiting_panel(&mut self, ui: &mut egui::Ui) {
+        // The accounts are copied: the panel asks the app about the
+        // state of each of them, and the app cannot be borrowed while
+        // it is being asked.
+        let rows: Vec<(usize, Account, String)> = self
+            .accounts
+            .clone()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, account)| {
+                let state = self.message_waiting.get(&account.id)?;
+                if !state.waiting {
+                    return None;
+                }
+                Some((index, account, waiting_label(state)))
+            })
+            .collect();
+
+        if rows.is_empty() {
+            return;
+        }
+
+        ui.separator();
+        ui.label(egui::RichText::new("MESSAGES").strong().size(11.0));
+        for (index, account, label) in rows {
+            ui.horizontal(|ui| {
+                // The lamp: amber — the colour of the account's "online"
+                // status, and the colour of a message that is waiting.
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(
+                    rect.center(),
+                    5.0,
+                    egui::Color32::from_rgb(216, 166, 48),
+                );
+                number(ui, index + 1);
+                ui.label(egui::RichText::new(&account.user).strong());
+                ui.colored_label(egui::Color32::from_rgb(216, 166, 48), label);
+            });
+        }
+    }
+
     /// The Busy Lamp Field: the lamps of the extensions the accounts
     /// watch.
     ///
@@ -7122,6 +7257,30 @@ fn number(ui: &mut egui::Ui, value: usize) {
         egui::FontId::proportional(11.0),
         egui::Color32::GRAY,
     );
+}
+
+/// What the panel says about the messages that are waiting.
+///
+/// The panel is narrow, so the label is short: the count, and the word
+/// that says what it is.
+fn waiting_label(state: &WaitingMessages) -> String {
+    match state.count_or_none() {
+        Some(count) => format!("{count} waiting"),
+        None => "waiting".to_string(),
+    }
+}
+
+/// What the Messages page says about the messages that are waiting.
+///
+/// The page has room, so it says the whole of it — and a server that
+/// says only **that** something is waiting is not asked for a number it
+/// did not give.
+fn waiting_sentence(state: &WaitingMessages) -> String {
+    match state.count_or_none() {
+        Some(1) => "The server says 1 message is waiting.".to_string(),
+        Some(count) => format!("The server says {count} messages are waiting."),
+        None => "The server says messages are waiting.".to_string(),
+    }
 }
 
 /// The name of an account.
@@ -10579,6 +10738,79 @@ mod tests {
             "the status line must say it: {}",
             app.status
         );
+    }
+
+    #[tokio::test]
+    async fn the_panel_says_that_messages_are_waiting() {
+        // The server says how many messages are waiting, and the panel
+        // says so where the user is looking.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.take_the_waiting_messages("acct-ui-1", true, 3, 1);
+
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("MESSAGES"),
+            "the panel has no messages section:\n{text}"
+        );
+        assert!(
+            text.contains("3 waiting"),
+            "the panel does not say how many are waiting:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_messages_page_says_that_messages_are_waiting() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.take_the_waiting_messages("acct-ui-1", true, 3, 1);
+        app.view = View::Messages;
+
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            text.contains("The server says 3 messages are waiting."),
+            "the page does not say what is waiting:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_says_nothing_is_waiting_takes_the_indicator_away() {
+        // The `Messages-Waiting` header says *no*: whatever the count
+        // was, the indicator goes away.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+
+        app.take_the_waiting_messages("acct-ui-1", true, 3, 1);
+        app.take_the_waiting_messages("acct-ui-1", false, 0, 0);
+
+        let output = frame(&mut app, &ctx);
+        let text = screen_text(&output);
+        assert!(
+            !text.contains("waiting"),
+            "the indicator is still there:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_header_without_a_count_does_not_erase_the_count() {
+        // The `Messages-Waiting` header carries no count, so a header
+        // that says *yes* must not throw the count of the subscription
+        // away.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+
+        app.take_the_waiting_messages("acct-ui-1", true, 3, 1);
+        app.take_the_waiting_messages("acct-ui-1", true, 0, 0);
+
+        let state = app
+            .message_waiting
+            .get("acct-ui-1")
+            .expect("the account is waiting");
+        assert_eq!(state.count, 3, "the count of the subscription is kept");
+        assert!(state.waiting);
     }
 
     #[tokio::test]
