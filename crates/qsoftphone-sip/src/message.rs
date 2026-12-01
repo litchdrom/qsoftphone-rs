@@ -573,6 +573,7 @@ mod tests {
             endpoint,
             crate::inspector::PublicAddress::default(),
             crate::session::SessionRegistry::new().media_config_handle(),
+            crate::session::SessionRegistry::new().video_config_handle(),
             crate::session::SessionRegistry::new().auto_answer_handle(),
         );
 

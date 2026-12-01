@@ -241,6 +241,20 @@ impl RtpSender {
 pub struct Received {
     /// The payload type the peer used.
     pub payload_type: u8,
+    /// The marker bit.
+    ///
+    /// It means two different things, and which one it is depends on
+    /// the codec (RFC 3551 §5.1 and RFC 6184 §5.1):
+    ///
+    /// * for **audio**, it marks the **first** packet of a talkspurt —
+    ///   the start of a talk, after a silence;
+    /// * for **video**, it marks the **last** packet of an access unit —
+    ///   the end of a frame.
+    ///
+    /// The audio plane sets it itself, because the packetizer cannot
+    /// know where a talk begins. The video plane reads it, because it
+    /// is what says that a frame is complete.
+    pub marker: bool,
     /// The sequence number — which frame this is.
     pub sequence_number: u16,
     /// The timestamp — where in the stream it belongs.
@@ -273,6 +287,7 @@ pub fn receive(
         from,
         Received {
             payload_type: packet.header.payload_type,
+            marker: packet.header.marker,
             sequence_number: packet.header.sequence_number,
             timestamp: packet.header.timestamp,
             payload: packet.payload.to_vec(),

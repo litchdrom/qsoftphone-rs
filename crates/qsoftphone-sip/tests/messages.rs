@@ -87,6 +87,7 @@ fn serve_incoming(
         },
         PublicAddress::default(),
         registry.media_config_handle(),
+        registry.video_config_handle(),
         registry.auto_answer_handle(),
     );
     let (calls, _call_events) = CallBus::new();
@@ -148,6 +149,7 @@ async fn sending_app(peer_addr: std::net::SocketAddr) -> (MessageManager, Cancel
         },
         PublicAddress::default(),
         registry.media_config_handle(),
+        registry.video_config_handle(),
         registry.auto_answer_handle(),
     );
     registry.insert("acct-1", session);

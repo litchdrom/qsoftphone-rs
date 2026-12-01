@@ -18,12 +18,33 @@ cpal = { workspace = true }
 # ship with sippy/libg722. It brings `nanoaudio-core` (shared types) and
 # `wide` (the SIMD helpers) with it.
 nanoaudio-g722 = "0.1.1"
+# The H.264 codec (RFC 6184). `openh264` is the Rust wrapper (BSD-2) over
+# Cisco's own C source, and the crate compiles that source **inside the
+# tree** — no system package, no network at build time. It brings
+# `openh264-sys2` and `nasm-rs` (the assembler for the x86 parts) with
+# it: three package names, and they are the only ones M7.2 adds.
+openh264 = "0.9"
 # The Opus codec (RFC 6716). It is a pure-Rust port of libopus — no C, no
 # FFI, and **no dependencies of its own**, so it adds exactly one crate to
 # the tree. Its MSRV is 1.85, which is the workspace's own.
 rusty-opus = "1.1"
 rtc = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# The camera, on Windows: DirectShow. The `windows` crate is
+# **already in the tree** — `cpal` and `tray-icon` pull it in — so
+# naming it here adds no package at all, only features.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_DirectShow",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 
 [dev-dependencies]
 # The test that counts the log lines needs a subscriber to write them

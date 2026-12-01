@@ -379,6 +379,9 @@ fn diagnostic_run(app: &mut app::QSoftphoneApp, number: &str, seconds: u64) {
     if let Some(media) = app.media_of_active() {
         tracing::info!("the media of the call: {media}");
     }
+    if let Some(video) = app.video_of_active() {
+        tracing::info!("the video of the call: {video}");
+    }
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     let mut last_report = std::time::Instant::now();
@@ -391,6 +394,12 @@ fn diagnostic_run(app: &mut app::QSoftphoneApp, number: &str, seconds: u64) {
                 tracing::info!("the levels of the call: {levels}");
             }
         }
+    }
+
+    // The video is reported **after** the call has run: the numbers that
+    // say what the picture did are only final at the end.
+    if let Some(video) = app.video_of_active() {
+        tracing::info!("the video of the call at the end: {video}");
     }
 
     app.hangup_now();

@@ -7350,10 +7350,11 @@ still **600** entries.
 
 ## M7 — The forward, and the video
 
-*M7.1 is built. The video is not: it is the schedule, and what each part
-costs. It was asked for after M6.35.*
+*M7.1 and M7.2 are built. The video is here: the session, the codec, the
+camera, and the rule that a server which refuses the picture does not cost
+the call. It was asked for after M6.35.*
 
-Two features, and they do not belong in one milestone. The **forward**
+Two features, and they did not belong in one milestone. The **forward**
 is signalling and history, and it fits this tree exactly — and it is
 done. The **video** brings a C library into a build that has none, and
 §8 of the brief puts it out of scope; it is scheduled anyway, and the
@@ -7542,27 +7543,33 @@ No new package: the `302` is the one M6.1 already had, the rule is a
 struct of its own, and the timer is tokio's. The Windows tree is still
 **324** package names, and the lock file is still **600** entries.
 
-### M7.2 — The video session
+### M7.2 — The video session, with H264 and the camera
 
-**The brief puts video out of scope.** §8: "Video calling". The user
-asked for it, so it is scheduled — but the cost is real, and it is
-written down here rather than found out in the middle of the
-milestone.
+**The brief puts video out of scope.** §8: "Video calling". The user asked
+for it, so it is here — but the cost is real, and it is written down here
+rather than found out in the middle of the milestone.
 
-**The server will not carry it.** A video offer is answered **501 Not
-Implemented**. That was measured on the user's own server, not by this
-build — there is no video in it yet — and it decides two things:
+**A server with no video in it answers `501 Not Implemented`.** That is the
+rule the softphone has to live by — and it is **not** what the user's own
+server does. The offer with the picture in it was measured against that
+server (Asterisk 22.8.0 at `193.178.169.164:5161`), and it was answered
+**100 Trying → 180 Ringing**, and on a later call **200 OK** with a video
+address of its own (`remote=Some("193.178.169.164:50428")`). No `501` was
+ever received from it: **that server carries the video.**
 
-* **A `501` to an offer that carries video must not lose the call.** The
-  app's own answer to a video offer is an audio-only one: the video
-  m-line is dropped and the audio stays up (§5.4's ordering, and the
-  machinery of M6.27 — the status line says what the server said).
+The rule is still the right rule, and it decides two things:
+
+* **A `501` to an offer that carries video must not lose the call.** A user
+  who turned the camera on dialled a person, not a video codec. So the `501`
+  is not the end of the call: the video goes, and the call is placed again
+  without it. The refused attempt still ends the way any refused call ends
+  — the history says `501` — and the call that follows is a call of its own.
 * **The video is proved without the server.** The loopback peer — the
   hand-written one that proves the calls in
-  `crates/qsoftphone-sip/tests/loopback_call.rs` — answers with a video
-  stream of its own; the frames go both ways over a real UDP socket and
-  the picture appears. A feature proved only against a loopback is
-  labelled as such, here and in the milestone's own notes.
+  `crates/qsoftphone-sip/tests/loopback_call.rs` — refuses a video offer
+  with `501`, and the call is placed again without the picture and
+  answered. A feature proved only against a loopback is labelled as such,
+  here and in the milestone's own notes.
 
 **What the tree already has.** `rtc-rtp 0.21.1` ships both halves of
 the RTP layer for **VP8, VP9, H264 and H265**: a `Payloader` for each
@@ -7571,35 +7578,71 @@ a `Depacketizer` for each (`Vp8Packet`, `Vp9Packet`, `H264Packet`,
 `H265SingleNALUnitPacket`). The packets are already there; nothing in
 the tree can **make** a frame.
 
-**What is missing.** An encoder and a decoder. There is no pure-Rust
+**What was missing.** An encoder and a decoder. There is no pure-Rust
 VP8, VP9 or H264 encoder, and none that is both maintained and
-dependency-light.
+dependency-light. And a camera: nothing in the tree could open one.
 
-**The main settings.** The codec list on the **main** settings page
-grows a video half — the video codecs the softphone offers, in the
-order it offers them, beside the audio ones — and the **video source**
-joins the **microphone** and the **speaker** in the same section: the
-camera the picture comes from. The list of cameras is read on the
-runtime, as the audio devices are.
+**The milestone was cut as one, not two.** The plan had an M7.2 that was
+plumbing with no codec behind it and an M7.3 that put the codec in. A
+codec picker with no codec in it is a lie on the screen, so the two were
+folded: **H264 is in this milestone**, and the picture that the settings
+promise is a picture that comes.
 
-**What M7.2 builds** — the plumbing, with no codec yet:
+#### The SDP: a second media line
 
-* The **SDP** gains a second media line, `m=video <port> RTP/AVP <pt>`,
-  in the offer and in the answer. `qsoftphone-sip/src/sdp.rs` writes
-  both by hand today, and the video line is a second `m=` with its own
-  `a=rtpmap` and its own `a=fmtp` — RFC 6184 §8.1 for H264's
-  `packetization-mode` and `profile-level-id`, RFC 7741 for VP9's
-  `profile-id`.
-* The call holds **two** RTP streams. The media plane is built around
-  one audio session — one socket, one sender, one jitter buffer — so
-  the video is a second socket, a second port and a second sender, and
-  the SDP names both ports.
-* The **video panel** in the call page: the remote picture as an egui
-  texture, and the local one as a small picture-in-picture. The frames
-  are decoded off the interface thread and arrive over a channel, as
-  the audio level does (§3, §6).
+The offer gains an `m=video` line beside the `m=audio` one, with its own
+port, its own payload type and its own parameters:
 
-### M7.3 — The first video codec: H264
+```text
+m=video 51234 RTP/AVP 96
+a=rtpmap:96 H264/90000
+a=fmtp:96 packetization-mode=1;profile-level-id=42e01f
+```
+
+The clock is **90 kHz** (RFC 6184 §8.1), so a frame at 15 fps is 6000
+units long. `packetization-mode=1` is the single-NAL-unit mode, and
+`profile-level-id=42e01f` is the **baseline profile at level 3.1** — what
+a desk phone and a softphone both understand.
+
+**The answer carries our own port**, and the peer's payload type is
+echoed back: RFC 3264 §6 says the answer may only name media the offer
+listed, and the payload type is the peer's choice to make. The answer
+also uses **our** `fmtp` — the parameters describe what we do with the
+stream, not what the peer asked for.
+
+**An answer with no video in it is byte-identical to the audio-only
+answer.** The offer and the answer are written by hand in
+`qsoftphone-sip/src/sdp.rs`, and a line that is not there must leave no
+trace: a peer that never asked for a picture must not find one in the
+answer.
+
+**A peer that answered `m=video 0` has said no.** That is the polite way
+of saying it (RFC 3264 §6), and it is read as no: the video is dropped and
+the audio goes on. A call is not lost because the picture was refused.
+
+#### Two RTP streams on one call
+
+The media plane is built around one audio session — one socket, one
+sender, one jitter buffer — so the video is a **second socket**, a second
+port and a second sender, and the SDP names both ports. The video session
+is a **handle** (`Arc` inside), not an owner: the interface reads the
+status of a call and the frame that is on the screen while the call
+itself is still being set up on another thread, and §6 of the brief
+forbids the interface waiting for anything.
+
+The frames are **polled, not pushed**: the session keeps the newest frame
+and hands it over once. A frame that is late is dropped rather than
+shown — a picture that is a third of a second late is not the call any
+more.
+
+**The marker bit means the opposite thing in video.** In audio it is on
+the **first** packet of a talkspurt; in video it is on the **last**
+packet of the access unit (RFC 6184 §5.1). The receiver gathers the NAL
+units until the marker arrives, and only then decodes. Getting this
+backwards is a picture that never arrives, or one that arrives half
+decoded.
+
+#### H264, through `openh264`
 
 **The codec:** `openh264` 0.9.10 — the Rust wrapper (BSD-2) over
 Cisco's `openh264-sys2`, whose `source` feature compiles Cisco's own C
@@ -7608,11 +7651,13 @@ package, no network at build time.
 
 **What it costs in the tree:** **three packages** — `openh264`,
 `openh264-sys2` and `nasm-rs` (the assembler for the x86 parts).
-`cc`, `walkdir`, `sha2` and `wide` are already in the tree. The
-Windows tree goes from **324** package names to **327**, and the lock
-file from **600** entries to about **603**. The build grows by the
-size of Cisco's C source, and the first build takes a minute or two
-longer than the others.
+`cc`, `walkdir`, `sha2` and `wide` are already in the tree. The lock
+file goes from **600** entries to **603**; the Windows tree, counted with
+`cargo tree --edges normal`, goes from **324** package names to **326**
+(`nasm-rs` is a *build* dependency of `openh264-sys2`, so it is in the
+lock file and not in the normal-edge tree). The build grows by the size of
+Cisco's C source, and the first build takes a minute or two longer than
+the others.
 
 **The licence:** the wrapper is BSD-2, and Cisco's own terms cover the
 H.264 **patent** — free for open-source and personal use, and a
@@ -7622,6 +7667,173 @@ that is not a problem; for a product it is.
 **Why H264 first:** it is the codec the desk phones and the servers
 already know, and `openh264` is the only one of the four with a clean
 Rust wrapper, a vendored source and the same MSRV as this tree (1.85).
+
+#### The keyframe, and the parameter sets
+
+**A keyframe every two seconds.** The codec codes the first frame of a
+stream as a keyframe and every frame after it as a difference. A peer that
+joined the call late — or that lost the first packet — therefore has
+nothing to decode from and never will: a difference depends on the frames
+that came before it. So the sender asks the codec for a keyframe every two
+seconds, and the keyframe carries the **sequence parameter set** and the
+**picture parameter set** with it. Two seconds is long enough that the
+keyframes do not cost the bit rate and short enough that a peer is back in
+the picture before the user has noticed it was gone.
+
+**The parameter sets travel in the stream.** RFC 6184 §8.2.2 lets a peer
+put the parameter sets in the SDP instead of in the stream; this build
+sends them **in-band**, with every keyframe, which is what RFC 6184 §5.2
+calls mode 1. The offer is built before the camera is open, so our own
+parameter sets are not known when the `fmtp` line is written — and a peer
+that insists on having them in the SDP is a peer this build does not
+satisfy yet. That is written down here rather than found out on a call.
+
+**And the parameter sets of the peer are read.** A peer that puts its
+parameter sets in the SDP has not sent them in the stream, and the decoder
+cannot read a picture without them: the `sprop-parameter-sets` of the offer
+or the answer are read out of the `fmtp` line, turned back into the NAL
+units they are, and handed to the decoder in front of the first picture.
+The base64 is decoded in the media crate, next to the codec that needs it
+— **no new package for it**.
+
+#### The camera: DirectShow, not Media Foundation
+
+The camera is opened through **DirectShow**, with the `windows` crate that
+is **already** in the tree — features only, **no new package at all**.
+
+**Media Foundation was tried first and does not work on this machine.**
+`MFEnumDeviceSources` returns `MF_E_NOT_FOUND` with an empty attribute
+store, and `mfdsm.dll` — the bridge that lets Media Foundation see
+DirectShow devices — is missing from `System32`. The camera is there and
+is well: `Get-PnpDevice -Class Camera` says *HP TrueVision HD Camera*,
+and DirectShow sees **both** cameras. So the device list and the capture
+go through DirectShow, where the same machine hands over a real frame —
+proved outside this build first, with `ffmpeg -f dshow`, which took a
+640×360 picture off the camera.
+
+The camera hands the frames over in **YUY2**, which is turned into the
+I420 the codec wants. The capture runs on a thread of its own — the
+system's capture call blocks until a frame is ready, and the interface
+thread must never block on anything (§3, §6) — and the device is let go
+of when the call ends, because a camera that is held open keeps the other
+programs out of it.
+
+#### The main settings
+
+Everything about the video is **global**, the way the sound settings are:
+the camera is a device of the machine, not of an account. The settings
+page grows a **VIDEO** section beside the sound one:
+
+* **Send the picture** — the switch. Off is the ordinary case: a call is
+  a voice call until somebody turns the camera on, and a peer that has no
+  video never has to say no. It has to be known **when the call is
+  placed**, because the offer carries the `m=video` line.
+* **Camera** — the picture's source, read on the runtime like the sound
+  card's devices.
+* **The video codecs**, in the order the offer names them, with the same
+  ▲ ▼ × controls the audio codecs have.
+
+The settings reach the call layer **now**, not at the next start: the
+call layer keeps a copy of the settings, and a copy that is not the one
+the user has just changed is a copy that offers the old picture.
+
+#### The call page
+
+The **video panel** sits under the media line: the remote picture as an
+egui texture, with a one-line status under it — the codec, whether the
+video is running, and what went wrong if something did. The picture keeps
+its own shape: a wide camera and a tall one are both cameras. The texture
+is **kept** between the frames — a new one every frame would make the
+graphics card upload a picture that has not changed.
+
+#### The 501 rule, in full
+
+* **Outbound.** The offer carries the picture. A server that has no video
+  in it answers `501`. The dialog ends, the video goes, and the call is
+  **placed again without it** — the same target, the same account, the
+  audio as it was. The refused attempt still publishes the end of a call,
+  the way any refused call does.
+* **Inbound.** The peer offered a picture and we answer with one, naming
+  our own port and the peer's payload type. The peer offered no picture
+  and the answer has none — RFC 3264 §6 does not allow an answer to
+  introduce media the offer did not list.
+* **Neither half can lose the call.** The audio goes on in every case.
+
+#### The live proof: the real app, the real camera
+
+The picture was measured, not assumed. The real app, with the camera on,
+called a peer on this machine over a real socket, and the peer counted what
+arrived:
+
+* **The offer carried the picture.** `m=video 52638 RTP/AVP 96`, with the
+  port the app's own video socket was bound to, and
+  `a=fmtp:96 packetization-mode=1;profile-level-id=42e01f`.
+* **314 RTP packets arrived in a 14-second call** — payload type 96, one
+  SSRC, the 90 kHz clock advancing (1072903504 → 1073731504), payload sizes
+  from 9 to 1188 bytes and 297 163 bytes in all.
+* **The stream on the wire was decodable**: **5 sequence parameter sets, 5
+  picture parameter sets, 35 fragments of an IDR slice and 274 ordinary
+  slices** — the parameter sets and the keyframes are there, every two
+  seconds, as the rule says.
+* **The marker was on 139 of the 314 packets** — one per frame, on the
+  **last** packet of the access unit, which is RFC 6184 §5.1 and the
+  opposite of what the audio does.
+* **And the picture came back.** The peer echoed the stream, and the app
+  **decoded every frame it had sent** — 138 sent, 138 decoded, none lost
+  (`sent=138 received=138 lost=0`): the camera, the encoder, the RTP, the
+  depacketizer and the decoder, all of them, over a real socket.
+
+Against the **user's own server** the offer with the picture was accepted:
+`100 Trying` → `180 Ringing`, and on a later call `200 OK` with a video
+address of its own. That server carries the video.
+
+#### What is proved, and how
+
+* The **picture goes over a real UDP socket**: two video sessions on the
+  loopback, a frame pushed into one, decoded out of the other, at the
+  right size — and the picture that comes back is the picture that was
+  sent (H.264 is lossy, so the bytes are not the same, but the two halves
+  of the test pattern are still two halves).
+* The **offer and the answer** carry the `m=video` line, the answer names
+  the port that is bound, and an offer with no video gets an answer with
+  no video — byte for byte the audio-only answer.
+* The **501 rule**: the loopback peer refuses a video offer with `501`,
+  and the call is placed again without the picture and answered.
+* The **keyframe**: the codec is asked for one every two seconds, and the
+  access unit that comes out of it carries the sequence parameter set and
+  the picture parameter set with it — so a peer that joined late is back
+  in the picture.
+* The **parameter sets of the peer**: a peer that puts them in its SDP
+  and sends the picture without them is decoded — over the loopback and
+  over the SIP layer, where the offer is read, the sets are handed to the
+  decoder and the picture comes back.
+* The **settings** carry the switch, the camera and the codec list, and
+  they reach the call layer and the settings file.
+* The **picture reaches the screen**: the frame becomes a texture, and
+  the same frame keeps the same texture.
+* The **camera** gives real frames from the real camera on this machine.
+
+#### What is not in this milestone
+
+* **The local picture** — the small picture-in-picture of the user's own
+  camera. The panel shows the **remote** picture; the local one is the
+  camera's own preview, and it is another thing.
+* **Our own `sprop-parameter-sets` in the offer.** The parameter sets
+  travel in the stream, in-band, with every keyframe — not in the SDP.
+  The offer is built before the camera is open, so they are not known
+  when the `fmtp` line is written, and a peer that insists on having
+  them in the SDP is a peer this build does not satisfy yet.
+* **The screen share**, and the recording of a video call.
+* **VP8 and VP9**, which are M7.4.
+* **H265**, for the two reasons above.
+
+### M7.3 — folded into M7.2
+
+The plan had M7.2 as the plumbing and M7.3 as the codec. They were cut as
+one milestone: a codec picker with no codec behind it is a lie on the
+screen, and the picture the settings promise has to be a picture that
+comes. **H264** is therefore in [M7.2](#m72--the-video-session-with-h264-and-the-camera),
+and there is no separate M7.3 to build.
 
 ### M7.4 — The second video codec: VP8 and VP9
 
@@ -7664,17 +7876,23 @@ decision, and a peer that speaks it.
 
 ### The dependency cost: nothing, three packages, and a whole library
 
-The Windows tree is **324** package names today and the lock file is
+The Windows tree was **324** package names before M7 and the lock file was
 **600** entries. M7.1 costs **nothing** — the `302` is built, the
 history column is a column, and the account has a place to keep two
-more fields. M7.2 costs **nothing** at the RTP layer, because the four
-codecs are already in `rtc-rtp`; the camera is either the `windows`
-crate that is **already** in the tree (Media Foundation behind a
-feature, **no new package at all**) or `nokhwa` (Apache-2.0,
-cross-platform), which brings its own core and its own per-platform
-bindings — counted when that milestone starts. M7.3 costs **three**
-packages and Cisco's C source. M7.4 costs **two** more packages and the
-whole of FFmpeg.
+more fields.
+
+M7.2 costs **three lock entries** — `openh264`, `openh264-sys2` and
+`nasm-rs` — and **two** names in the normal-edge tree, because
+`nasm-rs` is a *build* dependency of `openh264-sys2`. The lock file goes
+from **600** entries to **603**, and the tree from **324** names to
+**326**.
+
+The camera costs **nothing at all**: the `windows` crate is **already**
+in the tree, and DirectShow is a **feature** of it, not a package. That
+is the whole reason the camera is DirectShow and not `nokhwa` — which
+would have brought its own core and its own per-platform bindings.
+
+M7.4 costs **two** more packages and the whole of FFmpeg.
 
 ### What is *not* in M7
 
@@ -7774,8 +7992,8 @@ Taken from the brief, recorded here so they are not re-litigated:
 | **M6.35** | The **message summary**: the SIP SIMPLE half — the `message-summary` subscription of RFC 3428 with the `simple-message-summary` document read by hand, the `Messages-Waiting` header of RFC 3840 on the `REGISTER` answer, and a **messages are waiting** indicator in the panel and on the Messages page | **done** |
 | M6 | Settings & polish: accounts UI, transport selection, SIP domain, outbound proxy, ringtone, the feature codes of §5.9 | the ringtone is done in M6.1 and M6.2 |
 | **M7.1** | The **forwarding rule**: per account, a target and a delay (**0** = at once), every call on that account is forwarded with the `302`, and the history row says **Forwarded** and names the target — the one-off **Forward** button records the same way | **done** |
-| **M7.2** | The **video session**: the `m=video` line in the offer and the answer, the second RTP stream on the call, the **video codecs** and the **video source** in the main settings, and the video panel in the call page — proved against the loopback peer, because the server answers **501** | **planned** |
-| **M7.3** | The first video codec: **H264** through `openh264` — the picture encoded, sent, received and decoded | **planned** |
+| **M7.2** | The **video session**: the `m=video` line in the offer and the answer, the second RTP stream on the call, the **video codecs** and the **video source** in the main settings, the video panel in the call page, and **H264** through `openh264` — a `501` to a video offer does not lose the call, it places it again without the picture | **done** |
+| **M7.3** | *folded into M7.2* — the codec picker with no codec behind it is a lie on the screen | **done** |
 | **M7.4** | The second video codec: **VP8** and **VP9**, and what a bundled FFmpeg costs | **planned** |
 
 One milestone at a time; M3 does not start before M2 works end to end.
@@ -7842,7 +8060,7 @@ player lands.
 **Verified in this repository:**
 
 * `cargo build --workspace` succeeds (rustc 1.98.1, MSVC).
-* `cargo test --workspace` — 750 tests, all passing.
+* `cargo test --workspace` — 801 tests, all passing.
 * `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 * `cargo fmt --all --check` is clean.
 * `--smoke` starts the app, creates the directories, the log file and
@@ -8522,16 +8740,51 @@ player lands.
   the cause *302 Moved Temporarily*. The history page shows the amber
   **Forwarded** badge — and, in the row's details, **Forwarded to: 105**.
   The call is not in the calls list any more: it is over.
+* **The picture goes over a real UDP socket.** Two video sessions on the
+  loopback, a frame pushed into one and taken out of the other: the frame
+  came back at the size it was sent, and the two halves of the test
+  pattern were still two halves. H.264 is lossy, so the bytes are not the
+  same — the picture is.
+* **The offer and the answer carry the video line.** The `m=video` line
+  names the port that is **bound** — a port that is named but not bound is
+  a port the peer's picture disappears into — and the answer to an offer
+  with no picture has no picture in it, byte for byte the audio-only
+  answer.
+* **A `501` to a video offer does not lose the call.** The loopback peer
+  refuses the picture with `501 Not Implemented`, and the app places the
+  call again without it and is answered: the first offer carried
+  `m=video`, the second did not, and the call that came up was a call.
+* **A call that carries a picture is answered with one.** The peer offers
+  H.264, and the answer names the codec and the peer's own payload type.
+* **A keyframe every two seconds**, and it carries the sequence parameter
+  set and the picture parameter set with it — so a peer that joined the
+  call late is back in the picture.
+* **The parameter sets of the peer reach the decoder.** The peer puts them
+  in its SDP and sends the picture without them, and the picture comes
+  back — proved over the loopback and over the SIP layer, where the offer
+  is read and the sets are handed to the decoder in front of the first
+  picture.
+* **The settings carry the switch, the camera and the codec list**, and
+  they reach the call layer and the settings file — a copy that is not the
+  one the user has just changed is a copy that offers the old picture.
+* **The picture reaches the screen.** The frame becomes a texture, and the
+  same frame keeps the same texture from one frame to the next.
 
 **Not verified:**
 
-* **The video is not built.** It is scheduled in
-  [M7](#m7--the-forward-and-the-video) — the video session, the codecs and
-  the video source in the main settings, and what each of them costs — and
-  none of it is in this build yet. The **501** on a video offer was measured
-  on the user's own server, not by this build: there is no video in it to
-  measure. **H265** is put aside rather than dropped, and the reasons are
-  written down in the milestone.
+* **The picture is not proved through the user's own server.** The offer
+  with the picture in it was sent to that server and **accepted**: `100
+  Trying` → `180 Ringing`, and on a later call `200 OK` with a video
+  address of its own (`remote=Some("193.178.169.164:50428")`). What has
+  **not** been done is a call through that server to a peer that *shows* a
+  picture: there was no video-capable phone at the far end of it. The
+  frame going over the wire and coming back is proved against the
+  **loopback peer** — two video sessions on a real UDP socket, the picture
+  encoded, packetised, sent, taken apart and decoded — and, live, against
+  a peer on this machine with the **real camera**: 138 frames sent, 138
+  decoded back. The camera half is proved against the **real camera** on
+  this machine. **H265** is put aside rather than dropped, and the reasons
+  are written down in the milestone.
 
 * **A message the PBX sends to the app has not been seen arriving.** The
   app's own direction is proved both ways: the outgoing `MESSAGE` reaches

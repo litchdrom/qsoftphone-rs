@@ -78,6 +78,7 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     pub audio: AudioConfig,
     pub media: MediaConfig,
+    pub video: VideoConfig,
     pub network: NetworkConfig,
     pub ui: UiConfig,
     /// Whether incoming calls are answered by themselves.
@@ -113,6 +114,7 @@ impl Default for AppConfig {
             logging: LoggingConfig::default(),
             audio: AudioConfig::default(),
             media: MediaConfig::default(),
+            video: VideoConfig::default(),
             network: NetworkConfig::default(),
             ui: UiConfig::default(),
             auto_answer: AutoAnswerConfig::default(),
@@ -201,6 +203,58 @@ impl Default for MediaConfig {
             ],
             microphone: String::new(),
             speaker: String::new(),
+        }
+    }
+}
+
+/// The video settings.
+///
+/// The codecs are global, as the audio ones are: they are what the
+/// *softphone* speaks, not what one account speaks. The camera is a
+/// device of the machine, and the machine has one set of cameras.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoConfig {
+    /// The video codecs to offer, in preference order — `H264`.
+    ///
+    /// The first one is the one the peer is asked for; the peer may
+    /// answer with another one of these, and then that one is used.
+    pub codecs: Vec<String>,
+    /// The camera to take the picture from. Empty = the first camera
+    /// the machine has.
+    pub source: String,
+    /// Whether the camera is on.
+    ///
+    /// Off is the ordinary case: a call is a voice call until somebody
+    /// turns the camera on. The picture is not offered at all when it
+    /// is off, so a peer that has no video never has to say no.
+    pub enabled: bool,
+    /// The bit rate of the picture, in bits per second.
+    pub bitrate: u32,
+    /// The frame rate of the picture, in frames per second.
+    pub framerate: u32,
+    /// The width of the picture, in pixels.
+    pub width: u32,
+    /// The height of the picture, in pixels.
+    pub height: u32,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            // H264 is the only one this build speaks, so the list has
+            // one name in it. It is a list all the same: the day a
+            // second codec is added, it goes in here and nowhere else.
+            codecs: vec!["H264".to_string()],
+            source: String::new(),
+            enabled: false,
+            // A quarter of a megabit is a picture a person can be
+            // recognised in, and it is what a softphone's video was
+            // built for.
+            bitrate: 256_000,
+            framerate: 15,
+            width: 640,
+            height: 480,
         }
     }
 }

@@ -44,7 +44,10 @@ use qsoftphone_core::sip::refer::{
 };
 use qsoftphone_core::sip::uri::normalise_sip_target;
 use qsoftphone_core::wake::Wake;
-use qsoftphone_media::{Codec, MediaConfig, MediaSession, MediaStatus};
+use qsoftphone_media::{
+    Codec, MediaConfig, MediaSession, MediaStatus, VideoCodec, VideoConfig, VideoFrame,
+    VideoSession, VideoStatus, h264,
+};
 
 use crate::endpoint::split_host_port;
 use crate::sdp;
@@ -209,6 +212,21 @@ impl CallManager {
         self.sessions.media_config()
     }
 
+    /// Set what the video of a call should be.
+    ///
+    /// The codecs are the ones the offer names, in the order they are
+    /// preferred; the first one this build speaks is the one the peer
+    /// is asked for. The camera is named by its system name, and an
+    /// empty name means the first camera the machine has.
+    pub fn set_video_config(&mut self, config: VideoConfig) {
+        self.sessions.set_video_config(config);
+    }
+
+    /// What the video of a call should be.
+    pub fn video_config(&self) -> VideoConfig {
+        self.sessions.video_config()
+    }
+
     /// The session registry, for the registrar to publish into.
     pub fn sessions(&self) -> SessionRegistry {
         self.sessions.clone()
@@ -244,90 +262,15 @@ impl CallManager {
             .sessions
             .get(account_id)
             .ok_or(CallError::NotRegistered)?;
-        let account = session.account.clone();
-
-        let target_uri = normalise_sip_target(target, &account.registrar);
-        let callee: Uri = target_uri
-            .parse()
-            .map_err(|_| CallError::BadTarget(target_uri.clone()))?;
-        let caller: Uri = aor_of(&account)
-            .parse()
-            .map_err(|_| CallError::BadTarget(aor_of(&account)))?;
-
-        let (state_sender, state_receiver) = session.dialog_layer.new_dialog_state_channel();
-
-        // The media comes first: the SDP has to name the port the
-        // RTP socket is bound to, and the socket is what binds it.
-        let media_config = self.sessions.media_config();
-        let media = MediaSession::new(&media_config).map_err(|e| CallError::Sip(e.to_string()))?;
-
-        let option = InviteOption {
-            caller,
-            callee,
-            contact: contact_uri(&account, &session),
-            content_type: Some("application/sdp".to_string()),
-            offer: Some(sdp::offer_sdp(
-                &media_address(&session),
-                media.local_port(),
-                1,
-                &media_config.codecs,
-            )),
-            // §5.8: a PBX that challenges the INVITE with 401/407 has
-            // to be answered with the account's digest. Without a
-            // credential the stack treats the challenge as the final
-            // response and the call dies before it rings.
-            credential: credential_of(&account),
-            // The account's own extra headers: the ticket number, the
-            // CRM id, the queue. They go on the INVITE and nowhere else
-            // — a header that only means something on a call is
-            // dropped on the way out, so the REGISTER says nothing
-            // about it.
-            headers: custom_headers_of(&account, target),
-            ..Default::default()
-        };
-
-        let runtime = self.handle.clone();
-        let (dialog, _handle) = {
-            let _runtime = runtime.enter();
-            session
-                .dialog_layer
-                .do_invite_async(option, state_sender)
-                .map_err(|e| CallError::Sip(e.to_string()))?
-        };
-
-        let call_id = dialog.id().call_id.clone();
-        session.remember(&call_id, dialog);
-        session.remember_media(&call_id, media);
-        // What the user dialled. An attended transfer's `Refer-To` has
-        // to name the target, and this is the only place that knows it:
-        // the dialog's snapshot carries the peer's **Contact**, which is
-        // the server's address when the call went through a PBX.
-        session.remember_target(&call_id, target_uri.clone());
-
-        let mut event = CallEvent::new(CallEventType::OutgoingCallInitiated);
-        event.user = account.user.clone();
-        event.call_id = call_id.clone();
-        event.call_direction = Some(Direction::Outgoing);
-        event.caller = account.user.clone();
-        // The C++'s `CallEvent` carries the **URI** of the peer, not
-        // its user-part: `Application.cpp` runs `sipUriUserPart()` over
-        // `ev.callee` to get the number. The history row needs the
-        // full URI (§5.3), and the UI shows the user-part.
-        event.callee = target_uri.clone();
-        event.call_state = "initiating".to_string();
-        self.bus.publish(account_id, event);
-
-        self.handle.spawn(watch_dialog(
-            session.clone(),
-            call_id.clone(),
-            Direction::Outgoing,
-            account.user.clone(),
-            state_receiver,
-            self.bus.clone(),
-            media_config,
-        ));
-
-        Ok(call_id)
+        let video_config = self.sessions.video_config();
+        place_call_on(
+            &session,
+            &self.bus,
+            &self.handle,
+            account_id,
+            target,
+            video_config,
+        )
     }
 
     /// Answer an incoming call.
@@ -912,6 +855,23 @@ impl CallManager {
         session.media(call_id).map(|media| media.status())
     }
 
+    /// What the video of a call is doing.
+    pub fn video_status(&self, account_id: &str, call_id: &str) -> Option<VideoStatus> {
+        let session = self.sessions.get(account_id)?;
+        session.video(call_id).map(|video| video.status())
+    }
+
+    /// The newest frame the peer sent, if it is one we have not had
+    /// yet.
+    ///
+    /// The interface asks for it once a frame. A frame that is late is
+    /// dropped rather than shown: a picture that is a third of a
+    /// second late is not the call any more.
+    pub fn video_frame(&self, account_id: &str, call_id: &str) -> Option<Arc<VideoFrame>> {
+        let session = self.sessions.get(account_id)?;
+        session.video(call_id).and_then(|video| video.take_frame())
+    }
+
     /// The media of a call, if it has any.
     fn media_of(&self, account_id: &str, call_id: &str) -> Result<MediaSession, CallError> {
         let session = self
@@ -955,13 +915,47 @@ pub fn answer_call(session: &Arc<AccountSession>, call_id: &str) -> Result<(), C
 
     let headers = vec![Header::ContentType("application/sdp".into())];
     let offer = dialog.initial_request().body.clone();
-    let body = sdp::answer_sdp(
-        &offer,
-        &media_address(session),
-        media.local_port(),
-        1,
-        &media_config.codecs,
-    );
+
+    // The video is answered only when the peer offered it, when the
+    // camera is on, and when the codec it offered is one this build
+    // speaks. RFC 3264 §6: the answer may only name media the offer
+    // listed — and a peer that offered no picture gets no picture,
+    // which is the polite way of saying no.
+    //
+    // A call is not lost because the picture is refused: the audio
+    // goes on either way.
+    let video_config = session.video_config();
+    let video_format = sdp::choose_video_format(&offer, &video_config.codecs);
+    let video = if video_config.enabled && video_format.is_some() {
+        match VideoSession::new(video_config.clone()) {
+            Ok(video) => Some(video),
+            Err(e) => {
+                warn!(call_id = %call_id, error = %e, "the video could not be prepared");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let address = media_address(session);
+    let body = match &video {
+        Some(video) => sdp::answer_sdp_with_video(
+            &address,
+            media.local_port(),
+            video.port(),
+            &offer,
+            &media_config.codecs,
+            &video_config.codecs,
+        ),
+        None => sdp::answer_sdp(
+            &offer,
+            &address,
+            media.local_port(),
+            1,
+            &media_config.codecs,
+        ),
+    };
 
     // The answer settled on one of the formats the offer listed —
     // and the media has to speak that one. Without this the
@@ -982,7 +976,35 @@ pub fn answer_call(session: &Arc<AccountSession>, call_id: &str) -> Result<(), C
         }
     }
 
+    // And the same for the video: the peer said where its picture
+    // comes from in its own offer, and the answer only confirms the
+    // codec.
+    if let (Some(video), Some(format)) = (&video, &video_format) {
+        video.negotiate(VideoCodec::H264, format.payload_type);
+        if let Some(description) = sdp::parse_video(&offer) {
+            if let Some(address) = description.address {
+                if let Err(e) = video.set_remote(&address, description.port) {
+                    warn!(call_id = %call_id, error = %e, "the peer's video address did not resolve");
+                }
+            }
+            // The parameter sets the peer put in its offer. A peer that
+            // sends them there has not sent them in the stream, and the
+            // decoder cannot read a picture without them (RFC 6184
+            // §8.2.2).
+            if let Some(sets) = description
+                .parameter_sets
+                .as_deref()
+                .and_then(h264::parameter_sets)
+            {
+                video.set_parameter_sets(sets);
+            }
+        }
+    }
+
     session.remember_media(call_id, media);
+    if let Some(video) = video {
+        session.remember_video(call_id, video);
+    }
 
     dialog
         .accept_with_public_contact(
@@ -993,6 +1015,132 @@ pub fn answer_call(session: &Arc<AccountSession>, call_id: &str) -> Result<(), C
             Some(body),
         )
         .map_err(|e| CallError::Sip(e.to_string()))
+}
+
+/// Place a call: the offer, the dialog, and the watcher.
+///
+/// It is a free function and not a method of the call manager,
+/// because the **retry** places a call too: a server that refuses the
+/// picture with a `501` must not cost the user the call, so the call
+/// is placed again without the video — and the retry happens inside
+/// the dialog watcher, which has no manager of its own.
+///
+/// The video is the half that can be refused, so it is the half that
+/// decides the shape of the offer: with the camera on, the offer
+/// carries an `m=video` line beside the `m=audio` one.
+fn place_call_on(
+    session: &Arc<AccountSession>,
+    bus: &CallBus,
+    handle: &tokio::runtime::Handle,
+    account_id: &str,
+    target: &str,
+    video_config: VideoConfig,
+) -> Result<String, CallError> {
+    let account = session.account.clone();
+
+    let target_uri = normalise_sip_target(target, &account.registrar);
+    let callee: Uri = target_uri
+        .parse()
+        .map_err(|_| CallError::BadTarget(target_uri.clone()))?;
+    let caller: Uri = aor_of(&account)
+        .parse()
+        .map_err(|_| CallError::BadTarget(aor_of(&account)))?;
+
+    let (state_sender, state_receiver) = session.dialog_layer.new_dialog_state_channel();
+
+    // The media comes first: the SDP has to name the port the
+    // RTP socket is bound to, and the socket is what binds it.
+    let media_config = session.media_config();
+    let media = MediaSession::new(&media_config).map_err(|e| CallError::Sip(e.to_string()))?;
+
+    // And the video, for the same reason: the `m=video` line names the
+    // port the video socket is bound to. A port that is named but not
+    // bound is a port the peer's picture disappears into.
+    let with_video = video_config.enabled && !video_config.codecs.is_empty();
+    let video = if with_video {
+        Some(VideoSession::new(video_config.clone()).map_err(|e| CallError::Sip(e.to_string()))?)
+    } else {
+        None
+    };
+
+    let address = media_address(session);
+    let offer = match &video {
+        Some(video) => sdp::offer_sdp_with_video(
+            &address,
+            media.local_port(),
+            video.port(),
+            1,
+            &media_config.codecs,
+            &video_config.codecs,
+        ),
+        None => sdp::offer_sdp(&address, media.local_port(), 1, &media_config.codecs),
+    };
+
+    let option = InviteOption {
+        caller,
+        callee,
+        contact: contact_uri(&account, session),
+        content_type: Some("application/sdp".to_string()),
+        offer: Some(offer),
+        // §5.8: a PBX that challenges the INVITE with 401/407 has
+        // to be answered with the account's digest. Without a
+        // credential the stack treats the challenge as the final
+        // response and the call dies before it rings.
+        credential: credential_of(&account),
+        // The account's own extra headers: the ticket number, the
+        // CRM id, the queue. They go on the INVITE and nowhere else
+        // — a header that only means something on a call is
+        // dropped on the way out, so the REGISTER says nothing
+        // about it.
+        headers: custom_headers_of(&account, target),
+        ..Default::default()
+    };
+
+    let runtime = handle.clone();
+    let (dialog, _handle) = {
+        let _runtime = runtime.enter();
+        session
+            .dialog_layer
+            .do_invite_async(option, state_sender)
+            .map_err(|e| CallError::Sip(e.to_string()))?
+    };
+
+    let call_id = dialog.id().call_id.clone();
+    session.remember(&call_id, dialog);
+    session.remember_media(&call_id, media);
+    if let Some(video) = video {
+        session.remember_video(&call_id, video);
+    }
+    // What the user dialled. An attended transfer's `Refer-To` has
+    // to name the target, and this is the only place that knows it:
+    // the dialog's snapshot carries the peer's **Contact**, which is
+    // the server's address when the call went through a PBX.
+    session.remember_target(&call_id, target_uri.clone());
+
+    let mut event = CallEvent::new(CallEventType::OutgoingCallInitiated);
+    event.user = account.user.clone();
+    event.call_id = call_id.clone();
+    event.call_direction = Some(Direction::Outgoing);
+    event.caller = account.user.clone();
+    // The C++'s `CallEvent` carries the **URI** of the peer, not
+    // its user-part: `Application.cpp` runs `sipUriUserPart()` over
+    // `ev.callee` to get the number. The history row needs the
+    // full URI (§5.3), and the UI shows the user-part.
+    event.callee = target_uri.clone();
+    event.call_state = "initiating".to_string();
+    bus.publish(account_id, event);
+
+    handle.spawn(watch_dialog(
+        session.clone(),
+        call_id.clone(),
+        Direction::Outgoing,
+        account.user.clone(),
+        state_receiver,
+        bus.clone(),
+        video_config,
+    ));
+
+    Ok(call_id)
 }
 
 /// Whether an incoming call is to be answered by itself, and after
@@ -1226,7 +1374,7 @@ pub async fn handle_incoming_invite(
         account.user.clone(),
         state_receiver,
         bus,
-        session.media_config(),
+        session.video_config(),
     ));
 
     Ok(())
@@ -1267,9 +1415,16 @@ async fn watch_dialog(
     user: String,
     mut states: UnboundedReceiver<DialogState>,
     bus: CallBus,
-    media_config: MediaConfig,
+    video_config: VideoConfig,
 ) {
     let account_id = session.account.id.clone();
+    // The sound settings are the account's own: the session shares them
+    // with the registrar, and the codecs the offer named are the ones the
+    // answer may pick from.
+    let media_config = session.media_config();
+    // The runtime this watcher runs on. The retry needs it: the call
+    // it places again is watched the same way.
+    let runtime = tokio::runtime::Handle::current();
     let mut ended = false;
     let mut answered = false;
 
@@ -1345,12 +1500,63 @@ async fn watch_dialog(
                             }
                         }
                     }
+
+                    // And the same for the video. A peer that answered
+                    // without an `m=video` line has refused the
+                    // picture (RFC 3264 §6) — the call goes on without
+                    // it, and the video is let go of.
+                    if let Some(video) = session.video(&call_id) {
+                        match sdp::parse_video(&response.body) {
+                            Some(description) => {
+                                video.negotiate(VideoCodec::H264, description.payload_type);
+                                if let Some(address) = description.address {
+                                    if let Err(e) = video.set_remote(&address, description.port) {
+                                        warn!(
+                                            call_id = %call_id,
+                                            error = %e,
+                                            "the peer's video address did not resolve"
+                                        );
+                                    }
+                                }
+                                // The parameter sets the peer put in its
+                                // answer. A peer that sends them there
+                                // has not sent them in the stream, and the
+                                // decoder cannot read a picture without
+                                // them (RFC 6184 §8.2.2).
+                                if let Some(sets) = description
+                                    .parameter_sets
+                                    .as_deref()
+                                    .and_then(h264::parameter_sets)
+                                {
+                                    video.set_parameter_sets(sets);
+                                }
+                            }
+                            None => {
+                                info!(
+                                    call_id = %call_id,
+                                    "the peer answered without the picture; the call goes on without it"
+                                );
+                                session.forget_video(&call_id);
+                            }
+                        }
+                    }
                 }
 
                 // The audio starts here, on the runtime — never on the
                 // interface thread (§6).
                 if let Some(media) = session.media(&call_id) {
                     media.start(&media_config);
+                }
+
+                // And the video. The camera is opened here, on the
+                // runtime, for the same reason.
+                if let Some(video) = session.video(&call_id) {
+                    if let Err(e) = video.start() {
+                        // A machine with no camera is not a failed
+                        // call: the audio goes on, and the status says
+                        // why there is no picture.
+                        warn!(call_id = %call_id, error = %e, "the video could not be started");
+                    }
                 }
 
                 let mut event = CallEvent::new(CallEventType::CallAnswered);
@@ -1420,8 +1626,43 @@ async fn watch_dialog(
                 // The media goes first: the sound card is closed and
                 // the RTP threads stop before the call is forgotten.
                 session.forget_media(&call_id);
+                session.forget_video(&call_id);
 
                 let (code, cause) = terminated_code(&reason);
+
+                // The 501 rule.
+                //
+                // A server that does not want the picture says so with
+                // a `501 Not Implemented`, and the call must not be
+                // lost over it: the video goes, and the call is placed
+                // again without it. A user who turned the camera on
+                // dialled a person, not a video codec.
+                //
+                // The retry happens here, in the watcher, because this
+                // is where the refusal arrives.
+                let refused_the_video =
+                    code == 501 && direction == Direction::Outgoing && video_config.enabled;
+                if refused_the_video {
+                    if let Some(target) = session.target_of(&call_id) {
+                        let mut retry = video_config.clone();
+                        retry.enabled = false;
+                        info!(
+                            call_id = %call_id,
+                            target = %target,
+                            "the peer refused the picture; the call is placed again without it"
+                        );
+                        if let Err(e) =
+                            place_call_on(&session, &bus, &runtime, &account_id, &target, retry)
+                        {
+                            warn!(
+                                call_id = %call_id,
+                                error = %e,
+                                "the call could not be placed again without the picture"
+                            );
+                        }
+                    }
+                }
+
                 let mut event = CallEvent::new(CallEventType::CallEnded);
                 event.user = user.clone();
                 event.call_id = call_id.clone();
@@ -1916,6 +2157,7 @@ mod tests {
             endpoint,
             PublicAddress::default(),
             registry.media_config_handle(),
+            registry.video_config_handle(),
             registry.auto_answer_handle(),
         )
     }
@@ -1949,7 +2191,7 @@ mod tests {
             "104".to_string(),
             states,
             bus,
-            MediaConfig::default(),
+            VideoConfig::default(),
         ));
 
         // The account goes away.

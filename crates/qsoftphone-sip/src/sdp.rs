@@ -19,6 +19,20 @@
 //! that socket got is the port the SDP names. A port that is named
 //! but not bound is a port the peer's audio disappears into.
 //!
+//! ## The video
+//!
+//! The video is a **second stream** beside the audio: a second
+//! socket, a second port, a second `m=` line. RFC 6184 §8.1 puts
+//! H.264 on the 90 kHz clock, whatever the frame rate is — the
+//! frame rate is how often the frames come, not the clock they are
+//! counted on.
+//!
+//! The picture is never worth the call. An offer with no video, or
+//! an answer to one, leaves the audio exactly as it was: RFC 3264
+//! §6 makes the port of zero the polite way of saying "no", and a
+//! call must not be lost because the two ends could not agree on a
+//! picture.
+//!
 //! ## DTMF
 //!
 //! RFC 2833 puts the digits in the RTP stream, which needs the media
@@ -31,7 +45,7 @@
 //! Without it the peer falls back to RFC 4733, which is what this
 //! build can receive.
 
-use qsoftphone_media::Codec;
+use qsoftphone_media::{Codec, VideoCodec};
 
 /// The `Content-Type` of a DTMF relay body.
 pub const DTMF_RELAY_CONTENT_TYPE: &str = "application/dtmf-relay";
@@ -81,6 +95,32 @@ pub struct MediaDescription {
     pub address: Option<String>,
     /// The formats the `m=` line lists, in order.
     pub formats: Vec<MediaFormat>,
+}
+
+/// The video part of an SDP.
+///
+/// The video is a **second stream** beside the audio: a second
+/// socket, a second port, a second `m=` line. The peer reads two of
+/// them out of the offer and answers with two — or with one, if it
+/// does not want the picture (RFC 3264 §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoDescription {
+    /// The port the `m=video` line names. Zero means the peer does
+    /// not want video (RFC 3264 §6).
+    pub port: u16,
+    /// The address the video RTP comes from — the `c=` line.
+    pub address: Option<String>,
+    /// The payload type the video is on.
+    pub payload_type: u8,
+    /// The encoding name — `H264`.
+    pub encoding: String,
+    /// The parameter sets the peer put in its SDP.
+    ///
+    /// RFC 6184 §8.2.2: the sequence parameter set and the picture
+    /// parameter set, base64 encoded and separated by a comma. A peer
+    /// that sends them this way has not sent them in the stream, so
+    /// the decoder is told about them here.
+    pub parameter_sets: Option<String>,
 }
 
 /// What the peer's answer settled on.
@@ -222,6 +262,80 @@ pub fn offer_sdp_one_format(
     sdp.into_bytes()
 }
 
+/// The offer, with a video stream beside the audio one.
+///
+/// The video is a **second stream**: a second port, a second `m=`
+/// line, a second set of attributes. The peer reads two `m=` lines
+/// out of the offer and answers with two — or with one, if it does
+/// not want the picture (RFC 3264 §6).
+///
+/// The video port is the one the video socket is bound to, for the
+/// same reason the audio port is: a port that is named but not bound
+/// is a port the peer's video disappears into.
+///
+/// The video clock is **90 kHz**, whatever the frame rate is (RFC
+/// 6184 §8.1): the frame rate is how often the frames come, not the
+/// clock they are counted on.
+///
+/// With no video codec to offer there is no video line at all — an
+/// `m=video` line without a format in it is not an offer, it is a
+/// line some parsers reject.
+pub fn offer_sdp_with_video(
+    address: &str,
+    port: u16,
+    video_port: u16,
+    session_id: u64,
+    codecs: &[Codec],
+    video_codecs: &[VideoCodec],
+) -> Vec<u8> {
+    // The audio part is the offer this build has always made — the
+    // bytes of it must not move, or the audio stops working.
+    let mut offer =
+        offer_sdp_with_direction(address, port, session_id, codecs, Direction::SendRecv);
+    if let Some(video) = video_media(video_port, video_codecs) {
+        offer.extend_from_slice(video.as_bytes());
+    }
+    offer
+}
+
+/// The `m=video` section of an offer.
+///
+/// `None` when there is no codec to offer: a video line without a
+/// format in it is not an offer.
+fn video_media(video_port: u16, video_codecs: &[VideoCodec]) -> Option<String> {
+    let mut payload_types: Vec<u8> = Vec::new();
+    let mut attributes = String::new();
+
+    for codec in video_codecs {
+        let payload_type = codec.payload_type();
+        // The same codec twice would put the same number on the line
+        // twice, and a payload type may only be listed once.
+        if payload_types.contains(&payload_type) {
+            continue;
+        }
+        payload_types.push(payload_type);
+        attributes.push_str(&format!("a=rtpmap:{payload_type} {}\r\n", codec.rtpmap()));
+        // The parameters are the codec's own — RFC 6184 §8.1 wants
+        // the packetization mode and the profile the encoder makes.
+        if let Some(parameters) = codec.fmtp() {
+            attributes.push_str(&format!("a=fmtp:{payload_type} {parameters}\r\n"));
+        }
+    }
+
+    if payload_types.is_empty() {
+        return None;
+    }
+
+    let payload_types: Vec<String> = payload_types
+        .iter()
+        .map(|payload_type| payload_type.to_string())
+        .collect();
+    Some(format!(
+        "m=video {video_port} RTP/AVP {}\r\n{attributes}",
+        payload_types.join(" ")
+    ))
+}
+
 /// The answer to an offer.
 ///
 /// The codec is one the offer listed — RFC 3264 §6. When this build
@@ -273,6 +387,103 @@ pub fn answer_sdp(
          {media}"
     );
     sdp.into_bytes()
+}
+
+/// The answer to an offer that carried video.
+///
+/// When the peer's offer has no video, or the video is not one this
+/// build speaks, the answer is **audio only**: the video `m=` line
+/// is dropped and the audio stays up. A call must not be lost
+/// because the two ends could not agree on a picture (RFC 3264 §6 —
+/// a port of zero is the polite way of saying "no").
+///
+/// The video port in the answer is **our** port, the one the video
+/// socket is bound to: the peer reads it out of the answer and sends
+/// its picture there. The port the peer wants us to send to is the
+/// one it named in its own offer, and [`parse_video`] reads it.
+///
+/// The session id of the answer is the one the offer used — RFC 4566
+/// §5.2 only asks for a number that identifies the session, and the
+/// offer is the one thing the two ends have in common.
+pub fn answer_sdp_with_video(
+    address: &str,
+    port: u16,
+    video_port: u16,
+    offer: &[u8],
+    codecs: &[Codec],
+    video_codecs: &[VideoCodec],
+) -> Vec<u8> {
+    // The audio part is the answer this build has always made: the
+    // bytes of it must not move, or the audio stops working.
+    let mut answer = answer_sdp(offer, address, port, offer_session_id(offer), codecs);
+    if let Some(video) = video_answer(offer, video_port, video_codecs) {
+        answer.extend_from_slice(video.as_bytes());
+    }
+    answer
+}
+
+/// The `m=video` section of an answer.
+///
+/// `None` when there is nothing to answer with: the peer offered no
+/// video, or the video it offered is not one this build speaks. The
+/// audio of the call goes on either way.
+fn video_answer(offer: &[u8], video_port: u16, video_codecs: &[VideoCodec]) -> Option<String> {
+    let stream = parse_video_stream(offer)?;
+    // A port of zero says the peer does not want any video.
+    if stream.port == 0 {
+        return None;
+    }
+
+    // Our own preference decides which codec is used, and the
+    // peer's own payload type comes back — RFC 3264 §6. A peer that
+    // put H.264 on 97 has to have 97 echoed back, or the picture it
+    // sends is a picture we cannot read.
+    for wanted in video_codecs {
+        let Some(video_format) = stream
+            .formats
+            .iter()
+            .find(|candidate| candidate.encoding.eq_ignore_ascii_case(wanted.name()))
+        else {
+            continue;
+        };
+        let payload_type = video_format.payload_type;
+        // The parameters are ours: they say how *our* encoder
+        // behaves (RFC 6184 §8.1).
+        let fmtp = wanted
+            .fmtp()
+            .map(|parameters| format!("a=fmtp:{payload_type} {parameters}\r\n"))
+            .unwrap_or_default();
+        return Some(format!(
+            "m=video {video_port} RTP/AVP {payload_type}\r\n\
+             a=rtpmap:{payload_type} {}\r\n\
+             {fmtp}",
+            wanted.rtpmap()
+        ));
+    }
+
+    None
+}
+
+/// The session id of an offer.
+///
+/// The answer echoes it: RFC 4566 §5.2 asks for a number that
+/// identifies the session, and the offer is the one thing the two
+/// ends have in common. An offer without an `o=` line gets zero.
+fn offer_session_id(offer: &[u8]) -> u64 {
+    let text = String::from_utf8_lossy(offer);
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("o=") else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let _username = fields.next();
+        return fields
+            .next()
+            .and_then(|session_id| session_id.parse::<u64>().ok())
+            .unwrap_or(0);
+    }
+    0
 }
 
 /// The media part of an SDP.
@@ -390,6 +601,217 @@ pub fn parse_media(body: &[u8]) -> Option<MediaDescription> {
     })
 }
 
+/// The video part of a peer's offer or answer, if it has one.
+///
+/// The `c=` line of the session applies to the video stream as well:
+/// RFC 4566 §5.7 says a media level `c=` overrides it, and both are
+/// looked at. A peer that sends its video from another host than the
+/// one it describes in the session part is not rare.
+///
+/// A video stream with a port of zero is **no** video: RFC 3264 §6
+/// makes the port of zero the polite way of saying "no", and a
+/// sender that opens a stream to port zero sends its picture into
+/// the void.
+pub fn parse_video(body: &[u8]) -> Option<VideoDescription> {
+    let stream = parse_video_stream(body)?;
+    if stream.port == 0 {
+        return None;
+    }
+    // The first format of the line is the one the peer prefers —
+    // RFC 3264 §6.1 asks the answerer to keep the order — and the
+    // answer carries exactly one format anyway.
+    let video_format = stream.formats.first()?;
+    Some(VideoDescription {
+        port: stream.port,
+        address: stream.address,
+        payload_type: video_format.payload_type,
+        encoding: video_format.encoding.clone(),
+        parameter_sets: video_format.parameter_sets.clone(),
+    })
+}
+
+/// The `sprop-parameter-sets` of an `a=fmtp` line, if it has one.
+///
+/// RFC 6184 §8.2.2: the sequence parameter set and the picture
+/// parameter set, base64 encoded and separated by a comma. The
+/// parameters of a line are separated by semicolons, and the first one
+/// that is not a parameter is ignored.
+fn sprop_parameter_sets(parameters: &str) -> Option<String> {
+    parameters.split(';').find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("sprop-parameter-sets") {
+            return None;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    })
+}
+
+/// Whether the SDP carries a video stream the peer is willing to use.
+///
+/// A peer that wrote `m=video 0` is saying no (RFC 3264 §6), and
+/// that is no video either.
+pub fn has_video(body: &[u8]) -> bool {
+    parse_video(body).is_some()
+}
+
+/// The video stream of an SDP, while it is being read.
+struct VideoStream {
+    /// The port the `m=video` line names.
+    port: u16,
+    /// The address the video RTP comes from.
+    address: Option<String>,
+    /// The formats the `m=video` line lists, in order.
+    formats: Vec<VideoFormat>,
+}
+
+/// One video format from an SDP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFormat {
+    /// The payload type number.
+    pub payload_type: u8,
+    /// The encoding name — `H264`.
+    pub encoding: String,
+    /// The parameter sets the peer put in its SDP.
+    ///
+    /// RFC 6184 §8.2.2 — see [`VideoDescription::parameter_sets`].
+    pub parameter_sets: Option<String>,
+}
+
+/// The video stream of an SDP.
+///
+/// The session level `c=` line applies to it — RFC 4566 §5.7 — and a
+/// media level one overrides it.
+///
+/// `None` when the SDP has no video stream at all.
+fn parse_video_stream(body: &[u8]) -> Option<VideoStream> {
+    let text = String::from_utf8_lossy(body);
+
+    let mut session_address: Option<String> = None;
+    let mut media_address: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut payload_types: Vec<u8> = Vec::new();
+    let mut rtpmaps: Vec<(u8, String)> = Vec::new();
+    let mut fmtps: Vec<(u8, String)> = Vec::new();
+    let mut in_video = false;
+    let mut seen_media = false;
+
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+
+        if let Some(rest) = line.strip_prefix("m=") {
+            seen_media = true;
+            in_video = rest.starts_with("video ");
+            if in_video {
+                let mut parts = rest["video ".len()..].split_whitespace();
+                // The port may carry the number of the ports that
+                // follow it — RFC 4566 §5.14 — and the first one is
+                // the one the RTP comes to.
+                port = parts
+                    .next()
+                    .and_then(|value| value.split('/').next())
+                    .and_then(|value| value.parse::<u16>().ok());
+                let _protocol = parts.next();
+                for payload_type in parts {
+                    if let Ok(number) = payload_type.parse::<u8>() {
+                        payload_types.push(number);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !seen_media {
+            // The session level: the `c=` line applies to every
+            // media description unless one overrides it.
+            if let Some(rest) = line.strip_prefix("c=") {
+                if session_address.is_none() {
+                    session_address = connection_address(rest);
+                }
+            }
+            continue;
+        }
+
+        if !in_video {
+            // A different media type — the audio stream, say. Its
+            // attributes are not ours.
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("c=") {
+            if let Some(address) = connection_address(rest) {
+                media_address = Some(address);
+            }
+        } else if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+            // a=rtpmap:<pt> <encoding>/<clock>
+            let Some((payload_type, parameters)) = rest.split_once(' ') else {
+                continue;
+            };
+            let Ok(payload_type) = payload_type.trim().parse::<u8>() else {
+                continue;
+            };
+            let encoding = parameters
+                .trim()
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            rtpmaps.push((payload_type, encoding));
+        } else if let Some(rest) = line.strip_prefix("a=fmtp:") {
+            // a=fmtp:<pt> <parameters>
+            //
+            // The parameters of the format: the packetization mode and
+            // the profile for H.264, and the parameter sets the peer
+            // did not put in the stream (RFC 6184 §8.2.2).
+            let Some((payload_type, parameters)) = rest.split_once(' ') else {
+                continue;
+            };
+            let Ok(payload_type) = payload_type.trim().parse::<u8>() else {
+                continue;
+            };
+            fmtps.push((payload_type, parameters.trim().to_string()));
+        }
+    }
+
+    // No `m=video` line, or one without a port we can read.
+    let port = port?;
+
+    let formats = payload_types
+        .into_iter()
+        .map(|payload_type| {
+            // A format without an rtpmap is looked up in the static
+            // table of RFC 3551 §8.1 — and H.264 is not in it, so a
+            // video format without an rtpmap is one we do not speak.
+            let encoding = rtpmaps
+                .iter()
+                .find(|(pt, _)| *pt == payload_type)
+                .map(|(_, encoding)| encoding.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            // The parameters of the format, and with them the
+            // parameter sets the peer sent out of band.
+            let parameter_sets = fmtps
+                .iter()
+                .find(|(pt, _)| *pt == payload_type)
+                .and_then(|(_, parameters)| sprop_parameter_sets(parameters));
+            VideoFormat {
+                payload_type,
+                encoding,
+                parameter_sets,
+            }
+        })
+        .collect();
+
+    Some(VideoStream {
+        port,
+        address: media_address.or(session_address),
+        formats,
+    })
+}
+
 /// The address of a `c=` line.
 ///
 /// The line is `c=<nettype> <addrtype> <address>`; a peer may add
@@ -424,6 +846,26 @@ pub fn choose_format(offer: &[u8], codecs: &[Codec]) -> Option<MediaFormat> {
     let formats = offered_formats(offer);
     for wanted in codecs {
         if let Some(format) = formats
+            .iter()
+            .find(|format| format.encoding.eq_ignore_ascii_case(wanted.name()))
+        {
+            return Some(format.clone());
+        }
+    }
+    None
+}
+
+/// The video format to answer with.
+///
+/// The first video codec this build speaks that the offer listed, with
+/// the peer's own payload type. `None` when the offer and this build
+/// have nothing in common — and then the answer carries no video at
+/// all, which is the polite way of saying no (RFC 3264 §6).
+pub fn choose_video_format(offer: &[u8], codecs: &[VideoCodec]) -> Option<VideoFormat> {
+    let stream = parse_video_stream(offer)?;
+    for wanted in codecs {
+        if let Some(format) = stream
+            .formats
             .iter()
             .find(|format| format.encoding.eq_ignore_ascii_case(wanted.name()))
         {
@@ -563,6 +1005,29 @@ c=IN IP4 10.0.0.1\r\n\
 t=0 0\r\n\
 m=audio 4000 RTP/AVP 0\r\n\
 a=rtpmap:0 PCMU/8000\r\n";
+
+    /// The offer a peer sends with a camera: G.711 µ-law and H.264.
+    const VIDEO_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 4000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+m=video 4002 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n";
+
+    /// The offer a peer sends with a codec this build does not speak.
+    const VP8_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 4000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+m=video 4002 RTP/AVP 96\r\n\
+a=rtpmap:96 VP8/90000\r\n";
 
     /// The codecs this build speaks, in the default order.
     fn codecs() -> Vec<Codec> {
@@ -997,5 +1462,262 @@ a=rtpmap:0 PCMU/8000\r\n";
     fn something_that_is_not_a_dtmf_body_is_rejected() {
         assert!(parse_dtmf_relay(b"hello").is_none());
         assert!(parse_dtmf_relay(b"").is_none());
+    }
+
+    #[test]
+    fn the_offer_with_video_has_two_media_lines() {
+        // The video is a second stream: a second port, a second `m=`
+        // line, a second set of attributes. The peer reads two `m=`
+        // lines out of the offer.
+        let sdp = String::from_utf8(offer_sdp_with_video(
+            "10.0.0.5",
+            41234,
+            41236,
+            7,
+            &codecs(),
+            VideoCodec::ALL,
+        ))
+        .unwrap();
+        let media_lines: Vec<&str> = sdp.lines().filter(|line| line.starts_with("m=")).collect();
+        assert_eq!(media_lines.len(), 2, "{sdp}");
+        assert_eq!(media_lines[0], "m=audio 41234 RTP/AVP 0 8 9 111");
+        assert_eq!(media_lines[1], "m=video 41236 RTP/AVP 96");
+        // The video clock is 90 kHz whatever the frame rate is (RFC
+        // 6184 §8.1), and the parameters say what the encoder makes.
+        assert!(sdp.contains("a=rtpmap:96 H264/90000\r\n"), "{sdp}");
+        assert!(
+            sdp.contains("a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n"),
+            "{sdp}"
+        );
+    }
+
+    #[test]
+    fn the_answer_to_a_video_offer_has_the_video_line() {
+        let answer = String::from_utf8(answer_sdp_with_video(
+            "10.0.0.5",
+            41234,
+            41236,
+            VIDEO_OFFER.as_bytes(),
+            &codecs(),
+            VideoCodec::ALL,
+        ))
+        .unwrap();
+        // The answer carries **our** video port: the peer reads it
+        // out of the answer and sends its picture there.
+        assert!(answer.contains("m=video 41236 RTP/AVP 96\r\n"), "{answer}");
+        assert!(answer.contains("a=rtpmap:96 H264/90000\r\n"), "{answer}");
+        assert!(
+            answer.contains("a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n"),
+            "{answer}"
+        );
+        // And the audio of the call is untouched.
+        assert!(answer.contains("m=audio 41234 RTP/AVP 0\r\n"), "{answer}");
+    }
+
+    #[test]
+    fn the_answer_to_an_audio_offer_has_no_video() {
+        let answer = answer_sdp_with_video(
+            "10.0.0.5",
+            41234,
+            41236,
+            PCMU_OFFER.as_bytes(),
+            &codecs(),
+            VideoCodec::ALL,
+        );
+        assert!(!String::from_utf8_lossy(&answer).contains("m=video"));
+        // The bytes of the audio answer do not move: a peer that
+        // offers no video gets exactly the answer it got before.
+        assert_eq!(
+            answer,
+            answer_sdp(PCMU_OFFER.as_bytes(), "10.0.0.5", 41234, 1, &codecs())
+        );
+    }
+
+    #[test]
+    fn the_answer_is_audio_only_when_the_video_is_not_ours() {
+        // RFC 3264 §6: a port of zero is the polite way of saying
+        // "no", and the audio of the call goes on either way.
+        let answer = answer_sdp_with_video(
+            "10.0.0.5",
+            41234,
+            41236,
+            VP8_OFFER.as_bytes(),
+            &codecs(),
+            VideoCodec::ALL,
+        );
+        assert!(!String::from_utf8_lossy(&answer).contains("m=video"));
+        assert!(
+            String::from_utf8_lossy(&answer).contains("m=audio 41234 RTP/AVP 0\r\n"),
+            "the audio of the call must stay up"
+        );
+        assert_eq!(
+            answer,
+            answer_sdp(VP8_OFFER.as_bytes(), "10.0.0.5", 41234, 1, &codecs())
+        );
+    }
+
+    #[test]
+    fn a_video_on_a_dynamic_payload_type_is_echoed_back() {
+        // A peer may put H.264 on 97. The answer has to use the same
+        // number — the codec name alone is not enough.
+        let offer = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 4000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+m=video 4002 RTP/AVP 97\r\n\
+a=rtpmap:97 H264/90000\r\n";
+        let answer = String::from_utf8(answer_sdp_with_video(
+            "10.0.0.5",
+            41234,
+            41236,
+            offer.as_bytes(),
+            &codecs(),
+            VideoCodec::ALL,
+        ))
+        .unwrap();
+        assert!(answer.contains("m=video 41236 RTP/AVP 97\r\n"), "{answer}");
+        assert!(answer.contains("a=rtpmap:97 H264/90000\r\n"), "{answer}");
+    }
+
+    #[test]
+    fn the_video_of_an_offer_is_read() {
+        let video = parse_video(VIDEO_OFFER.as_bytes()).expect("the video");
+        assert_eq!(video.port, 4002);
+        assert_eq!(video.payload_type, 96);
+        assert_eq!(video.encoding, "H264");
+        // The session level `c=` line applies to the video stream as
+        // well (RFC 4566 §5.7).
+        assert_eq!(video.address.as_deref(), Some("10.0.0.1"));
+        assert!(has_video(VIDEO_OFFER.as_bytes()));
+        // And there are no parameter sets: the offer does not carry
+        // any.
+        assert!(video.parameter_sets.is_none());
+    }
+
+    #[test]
+    fn the_parameter_sets_of_the_peer_are_read() {
+        // RFC 6184 §8.2.2: a peer may put the sequence parameter set
+        // and the picture parameter set in the `fmtp` line instead of
+        // in the stream.
+        let offer = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 4000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+m=video 4002 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 packetization-mode=1;profile-level-id=42e01f;sprop-parameter-sets=Z0IAH6ZQFAFuwEQ==,aM48gA==\r\n";
+        let video = parse_video(offer.as_bytes()).expect("the video");
+        assert_eq!(
+            video.parameter_sets.as_deref(),
+            Some("Z0IAH6ZQFAFuwEQ==,aM48gA==")
+        );
+
+        // The parameter sets belong to the payload type they were
+        // written for: a second format with a line of its own keeps
+        // its own.
+        let two = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=video 4002 RTP/AVP 96 97\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 sprop-parameter-sets=AAAA\r\n\
+a=rtpmap:97 H264/90000\r\n\
+a=fmtp:97 sprop-parameter-sets=BBBB\r\n";
+        let stream = parse_video(two.as_bytes()).expect("the video");
+        assert_eq!(stream.parameter_sets.as_deref(), Some("AAAA"));
+    }
+
+    #[test]
+    fn an_fmtp_line_without_parameter_sets_has_none() {
+        let offer = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=video 4002 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n";
+        let video = parse_video(offer.as_bytes()).expect("the video");
+        assert!(video.parameter_sets.is_none());
+
+        // An empty value is no value.
+        let empty = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=video 4002 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 sprop-parameter-sets=\r\n";
+        assert!(
+            parse_video(empty.as_bytes())
+                .expect("the video")
+                .parameter_sets
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_media_level_address_wins_over_the_session_level_one_for_the_video() {
+        // RFC 4566 §5.7: the media level `c=` overrides the session
+        // level, and the video stream is a media description of its
+        // own.
+        let offer = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 4000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+m=video 4002 RTP/AVP 96\r\n\
+c=IN IP4 192.168.1.50\r\n\
+a=rtpmap:96 H264/90000\r\n";
+        let video = parse_video(offer.as_bytes()).expect("the video");
+        assert_eq!(video.address.as_deref(), Some("192.168.1.50"));
+    }
+
+    #[test]
+    fn an_sdp_without_video_has_no_video() {
+        assert!(parse_video(PCMU_OFFER.as_bytes()).is_none());
+        assert!(parse_video(b"").is_none());
+        assert!(!has_video(PCMU_OFFER.as_bytes()));
+    }
+
+    #[test]
+    fn a_video_line_with_port_zero_is_no_video() {
+        // RFC 3264 §6: the port of zero says "no video". A sender
+        // that opened a stream to port zero would send its picture
+        // into the void.
+        let offer = "v=0\r\n\
+o=- 1 1 IN IP4 10.0.0.1\r\n\
+s=-\r\n\
+c=IN IP4 10.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 4000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+m=video 0 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n";
+        assert!(parse_video(offer.as_bytes()).is_none());
+        assert!(!has_video(offer.as_bytes()));
+        // And the answer to it is audio only: the peer said no.
+        let answer = String::from_utf8(answer_sdp_with_video(
+            "10.0.0.5",
+            41234,
+            41236,
+            offer.as_bytes(),
+            &codecs(),
+            VideoCodec::ALL,
+        ))
+        .unwrap();
+        assert!(!answer.contains("m=video"), "{answer}");
+        assert!(answer.contains("m=audio 41234 RTP/AVP 0\r\n"), "{answer}");
     }
 }

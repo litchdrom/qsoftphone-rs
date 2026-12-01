@@ -57,20 +57,29 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 pub mod audio;
+pub mod camera;
 pub mod codec;
+pub mod directshow;
+pub mod frame;
+pub mod h264;
 pub mod jitter;
 pub mod rtp;
 pub mod sound;
+pub mod video;
 
 pub use audio::{
     AudioError, AudioState, DeviceInfo, EchoReport, LevelSink, OutboundFrame, REMOTE_SESSION_HINT,
     REMOTE_SESSION_MIC_HINT, devices, is_remote_session, play_echo_test, play_test_sound,
 };
+pub use camera::{Camera, CameraDevice, CameraError, cameras};
 pub use codec::Codec;
+pub use frame::VideoFrame;
+pub use h264::{H264Decoder, H264Encoder, H264Error};
 pub use rtp::RtpSocket;
 pub use sound::{
     Sound, SoundError, SoundOptions, SoundPlayer, read_wav, ringback_samples, ringtone_samples,
 };
+pub use video::{VideoCodec, VideoConfig, VideoError, VideoSession, VideoStatus};
 
 /// How long the receiving thread waits before it looks at the stop
 /// flag again.

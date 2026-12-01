@@ -24,7 +24,7 @@ use rsipstack::transaction::transaction::TransactionEventSender;
 use qsoftphone_core::config::AutoAnswerConfig;
 use qsoftphone_core::model::account::Account;
 use qsoftphone_core::sip::blf::{BlfState, DialogInfo, Presence};
-use qsoftphone_media::{MediaConfig, MediaSession};
+use qsoftphone_media::{MediaConfig, MediaSession, VideoConfig, VideoSession};
 
 use crate::blf::{BlfEvent, BlfLamp, BlfSubscription};
 use crate::forward::ForwardRule;
@@ -59,6 +59,13 @@ pub struct AccountSession {
     /// status of a call while the call is still being set up on
     /// another thread.
     media: Mutex<HashMap<String, MediaSession>>,
+    /// The video of the calls that are up, keyed by SIP Call-ID.
+    ///
+    /// The video is a second stream beside the audio, with its own
+    /// socket, its own port and its own threads — and it is the half
+    /// that can be refused: a peer that does not want the picture
+    /// answers without it, and the call goes on.
+    video: Mutex<HashMap<String, VideoSession>>,
     /// The consultation leg of an attended transfer, keyed by the
     /// Call-ID of the call being transferred.
     ///
@@ -98,6 +105,12 @@ pub struct AccountSession {
     /// section of the config file held the codec priorities for the
     /// whole application, not for one account.
     media_config: Arc<RwLock<MediaConfig>>,
+    /// What the video of a call should be.
+    ///
+    /// Global as well: the camera is a device of the machine, and the
+    /// video codecs are what the softphone speaks, not what one
+    /// account speaks.
+    video_config: Arc<RwLock<VideoConfig>>,
     /// Whether incoming calls are answered by themselves.
     ///
     /// Global as well: the setting is on for the whole application, or
@@ -135,6 +148,7 @@ impl AccountSession {
         endpoint: Endpoint,
         public_address: PublicAddress,
         media_config: Arc<RwLock<MediaConfig>>,
+        video_config: Arc<RwLock<VideoConfig>>,
         auto_answer: Arc<RwLock<AutoAnswerConfig>>,
     ) -> Arc<Self> {
         let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
@@ -152,11 +166,13 @@ impl AccountSession {
             token: CancellationToken::new(),
             dialogs: Mutex::new(HashMap::new()),
             media: Mutex::new(HashMap::new()),
+            video: Mutex::new(HashMap::new()),
             consultations: Mutex::new(HashMap::new()),
             targets: Mutex::new(HashMap::new()),
             ringing_calls: Mutex::new(HashMap::new()),
             state_senders: Mutex::new(HashMap::new()),
             media_config,
+            video_config,
             auto_answer,
             forward,
             blf: Mutex::new(HashMap::new()),
@@ -179,12 +195,24 @@ impl AccountSession {
         for (_, session) in media.drain() {
             session.stop();
         }
+        // The camera goes with it: a call that is still open would
+        // keep the camera, and the next one would find the device
+        // already in use.
+        let mut video = self.video.lock().expect("video lock");
+        for (_, session) in video.drain() {
+            session.stop();
+        }
         self.dialogs.lock().expect("dialog lock").clear();
     }
 
     /// What the media of a call should be.
     pub fn media_config(&self) -> MediaConfig {
         self.media_config.read().expect("media settings").clone()
+    }
+
+    /// What the video of a call should be.
+    pub fn video_config(&self) -> VideoConfig {
+        self.video_config.read().expect("video settings").clone()
     }
 
     /// Whether incoming calls are answered by themselves.
@@ -365,6 +393,34 @@ impl AccountSession {
     pub fn forget_media(&self, call_id: &str) {
         if let Some(media) = self.media.lock().expect("media lock").remove(call_id) {
             media.stop();
+        }
+    }
+
+    /// Remember the video of a call.
+    ///
+    /// The session is created before the offer is built: the SDP has
+    /// to name a port that is really bound, and the socket is what
+    /// binds it.
+    pub fn remember_video(&self, call_id: &str, video: VideoSession) {
+        self.video
+            .lock()
+            .expect("video lock")
+            .insert(call_id.to_string(), video);
+    }
+
+    /// The video of a call, if it has any.
+    pub fn video(&self, call_id: &str) -> Option<VideoSession> {
+        self.video.lock().expect("video lock").get(call_id).cloned()
+    }
+
+    /// Forget the video of a call that has ended.
+    ///
+    /// The camera is let go of and the two threads stop on the way
+    /// out — a camera that is held open keeps the other programs out
+    /// of it.
+    pub fn forget_video(&self, call_id: &str) {
+        if let Some(video) = self.video.lock().expect("video lock").remove(call_id) {
+            video.stop();
         }
     }
 
@@ -597,6 +653,8 @@ pub struct SessionRegistry {
     inner: Arc<Mutex<HashMap<String, Arc<AccountSession>>>>,
     /// What the media of a call should be.
     media_config: Arc<RwLock<MediaConfig>>,
+    /// What the video of a call should be.
+    video_config: Arc<RwLock<VideoConfig>>,
     /// Whether incoming calls are answered by themselves.
     auto_answer: Arc<RwLock<AutoAnswerConfig>>,
 }
@@ -610,6 +668,25 @@ impl SessionRegistry {
     /// The media settings, read.
     pub fn media_config(&self) -> MediaConfig {
         self.media_config.read().expect("media settings").clone()
+    }
+
+    /// The video settings, read.
+    pub fn video_config(&self) -> VideoConfig {
+        self.video_config.read().expect("video settings").clone()
+    }
+
+    /// The video settings, set.
+    ///
+    /// The registrar and the call layer both read them, so they are
+    /// shared: a codec the user picks has to reach the offer that is
+    /// built.
+    pub fn set_video_config(&self, config: VideoConfig) {
+        *self.video_config.write().expect("video settings") = config;
+    }
+
+    /// The shared handle to the video settings.
+    pub fn video_config_handle(&self) -> Arc<RwLock<VideoConfig>> {
+        self.video_config.clone()
     }
 
     /// The media settings, set.
@@ -715,6 +792,7 @@ mod tests {
             endpoint,
             PublicAddress::default(),
             registry.media_config_handle(),
+            registry.video_config_handle(),
             registry.auto_answer_handle(),
         );
 
@@ -752,6 +830,7 @@ mod tests {
             endpoint,
             PublicAddress::default(),
             registry.media_config_handle(),
+            registry.video_config_handle(),
             registry.auto_answer_handle(),
         );
 
@@ -789,6 +868,7 @@ mod tests {
             endpoint,
             PublicAddress::default(),
             registry.media_config_handle(),
+            registry.video_config_handle(),
             registry.auto_answer_handle(),
         );
 

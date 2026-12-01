@@ -209,6 +209,22 @@ pub struct QSoftphoneApp {
     devices: Vec<DeviceInfo>,
     /// Whether the devices have been read yet.
     devices_loaded: bool,
+    /// The cameras of this machine.
+    ///
+    /// They are read on the runtime, like the sound card's devices:
+    /// asking the system what cameras it has is a slow operation, and
+    /// the interface thread must not wait for it (§3).
+    cameras: Vec<qsoftphone_media::CameraDevice>,
+    /// Whether the cameras have been read yet.
+    cameras_loaded: bool,
+    /// The picture of the call that is up.
+    ///
+    /// The frame comes off the video stream as an I420 picture, is
+    /// turned into RGBA, and is put into this texture. The texture is
+    /// kept between the frames: a new one every frame would make the
+    /// graphics card do the work of uploading a picture that has not
+    /// changed.
+    video_texture: Option<egui::TextureHandle>,
     /// Whether this is a remote session.
     ///
     /// It cannot change while the app runs, so it is read once at
@@ -318,6 +334,8 @@ enum SoundAction {
 enum MediaUpdate {
     /// The sound card's devices.
     Devices(Vec<DeviceInfo>),
+    /// The cameras of this machine.
+    Cameras(Vec<qsoftphone_media::CameraDevice>),
     /// The test sound has finished — or could not be played.
     SoundTest(Result<(), String>),
     /// The echo test has finished — or could not be run.
@@ -735,6 +753,10 @@ impl QSoftphoneApp {
         // The media settings are shared with the registrar: the codec
         // the user picks has to reach the offer that is built.
         calls.set_media_config(media_config_of(&config));
+        // And so are the video settings: the picture is a second
+        // stream beside the audio, and the codecs the user picks have
+        // to reach the offer that is built.
+        calls.set_video_config(video_config_of(&config));
         // And so are the auto-answer settings: the call layer holds a
         // copy of them, and the copy has to be the one the user has
         // chosen.
@@ -809,6 +831,9 @@ impl QSoftphoneApp {
             first_frame_drawn: false,
             devices: Vec::new(),
             devices_loaded: false,
+            cameras: Vec::new(),
+            cameras_loaded: false,
+            video_texture: None,
             remote_session: qsoftphone_media::is_remote_session(),
             sound_test: SoundTest::Idle,
             echo_test: EchoTest::Idle,
@@ -3091,6 +3116,77 @@ impl QSoftphoneApp {
             .collect()
     }
 
+    /// Set the video codecs the offer lists, in order.
+    fn set_video_codecs(&mut self, codecs: Vec<String>) {
+        if codecs.is_empty() {
+            // A call with no video codec has no picture in it.
+            self.status = "At least one video codec has to stay on.".to_string();
+            return;
+        }
+        self.config.video.codecs = codecs;
+        self.push_video_config();
+    }
+
+    /// The video codecs the offer lists, in order.
+    fn enabled_video_codecs(&self) -> Vec<qsoftphone_media::VideoCodec> {
+        self.config
+            .video
+            .codecs
+            .iter()
+            .filter_map(|name| qsoftphone_media::VideoCodec::from_name(name))
+            .collect()
+    }
+
+    /// Take a video codec out of the offer.
+    fn remove_video_codec(&mut self, codec: qsoftphone_media::VideoCodec) {
+        let mut codecs = self.enabled_video_codecs();
+        codecs.retain(|c| *c != codec);
+        let names: Vec<String> = codecs.iter().map(|c| c.name().to_string()).collect();
+        self.set_video_codecs(names);
+    }
+
+    /// Put a video codec back into the offer, at the end.
+    fn add_video_codec(&mut self, codec: qsoftphone_media::VideoCodec) {
+        let mut codecs = self.enabled_video_codecs();
+        if codecs.contains(&codec) {
+            return;
+        }
+        codecs.push(codec);
+        let names: Vec<String> = codecs.iter().map(|c| c.name().to_string()).collect();
+        self.set_video_codecs(names);
+    }
+
+    /// Move a video codec up or down in the offer.
+    fn move_video_codec(&mut self, codec: qsoftphone_media::VideoCodec, up: bool) {
+        let mut codecs = self.enabled_video_codecs();
+        let Some(index) = codecs.iter().position(|c| *c == codec) else {
+            return;
+        };
+        let other = if up {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1)
+        };
+        let Some(other) = other else {
+            return;
+        };
+        codecs.swap(index, other);
+        let names: Vec<String> = codecs.iter().map(|c| c.name().to_string()).collect();
+        self.set_video_codecs(names);
+    }
+
+    /// Turn the camera on or off.
+    fn set_video_enabled(&mut self, enabled: bool) {
+        self.config.video.enabled = enabled;
+        self.push_video_config();
+    }
+
+    /// Set the camera the picture comes from.
+    fn set_video_source(&mut self, name: String) {
+        self.config.video.source = name;
+        self.push_video_config();
+    }
+
     /// Take a codec out of the offer.
     fn remove_codec(&mut self, codec: Codec) {
         let mut codecs = self.enabled_codecs();
@@ -3164,6 +3260,20 @@ impl QSoftphoneApp {
         }
     }
 
+    /// Push the video settings into the call layer and into the
+    /// settings file.
+    ///
+    /// The same rule as the sound settings: the call layer keeps a
+    /// copy, and a copy that is not the one the user has just changed
+    /// is a copy that offers the old picture.
+    fn push_video_config(&mut self) {
+        let video = video_config_of(&self.config);
+        self.calls.set_video_config(video);
+        if let Err(e) = self.config.save(&self.paths.config_file()) {
+            tracing::warn!(error = %e, "could not persist the video settings");
+        }
+    }
+
     /// The auto-answer settings — into the config, into the call layer
     /// and onto the disk.
     ///
@@ -3199,6 +3309,26 @@ impl QSoftphoneApp {
             let _ = sender.send(MediaUpdate::Devices(devices));
             // The devices are on the channel; the window has to hear
             // about them.
+            wake.wake();
+        });
+    }
+
+    /// Read the cameras of this machine.
+    ///
+    /// The same rule as the sound card's devices: asking the system
+    /// what cameras it has takes a moment, so it happens on the
+    /// runtime and not on the interface thread (§3).
+    fn load_cameras(&mut self) {
+        if self.cameras_loaded {
+            return;
+        }
+        self.cameras_loaded = true;
+
+        let sender = self.media_updates_tx.clone();
+        let wake = self.wake.clone();
+        self.runtime.spawn_blocking(move || {
+            let cameras = qsoftphone_media::cameras();
+            let _ = sender.send(MediaUpdate::Cameras(cameras));
             wake.wake();
         });
     }
@@ -3480,6 +3610,10 @@ impl QSoftphoneApp {
                 MediaUpdate::Devices(devices) => {
                     self.devices = devices;
                     self.devices_loaded = true;
+                }
+                MediaUpdate::Cameras(cameras) => {
+                    self.cameras = cameras;
+                    self.cameras_loaded = true;
                 }
                 MediaUpdate::SoundTest(Ok(())) => {
                     self.sound_test = SoundTest::Done;
@@ -4430,6 +4564,16 @@ impl QSoftphoneApp {
                 egui::RichText::new(summary)
                     .small()
                     .color(egui::Color32::GRAY),
+            );
+
+            // The picture.
+            let video = self.calls.video_status(&call.account_id, &call.call_id);
+            let frame = self.calls.video_frame(&call.account_id, &call.call_id);
+            draw_video_panel(
+                ui,
+                video.as_ref(),
+                frame.as_deref(),
+                &mut self.video_texture,
             );
 
             // The levels.
@@ -6664,6 +6808,115 @@ impl QSoftphoneApp {
             self.set_auto_answer(auto);
         }
         ui.add_space(10.0);
+
+        // The video.
+        //
+        // The picture is a second stream beside the audio: a second
+        // port, a second `m=` line in the offer, and a second codec
+        // the peer may refuse. Everything about it is global, the way
+        // the sound settings are: the camera is a device of the
+        // machine, not of an account.
+        //
+        // It is at the bottom of the page so that the sound card's own
+        // buttons stay where they were: a setting that is pushed out
+        // of sight by the section above it is a setting that has gone
+        // missing.
+        ui.label(egui::RichText::new("VIDEO").strong().size(11.0));
+        ui.separator();
+
+        // The cameras are read on the runtime (§3), like the sound
+        // card's devices.
+        self.load_cameras();
+
+        // The switch. Off is the ordinary case: a call is a voice call
+        // until somebody turns the camera on, and a peer that has no
+        // video never has to say no.
+        let mut enabled = self.config.video.enabled;
+        if ui.checkbox(&mut enabled, "Send the picture").changed() {
+            self.set_video_enabled(enabled);
+        }
+        ui.weak("The offer carries a video line beside the audio one. A server that refuses the picture gets the call again without it.");
+        ui.add_space(4.0);
+
+        // The camera the picture comes from.
+        let current = self.config.video.source.clone();
+        ui.horizontal(|ui| {
+            ui.label("Camera");
+            egui::ComboBox::from_id_salt("video_source")
+                .selected_text(device_label(&current))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(current.is_empty(), "The first camera")
+                        .clicked()
+                    {
+                        self.set_video_source(String::new());
+                    }
+                    // The names are taken out first: the loop borrows
+                    // the list, and the click needs the app itself.
+                    let names: Vec<String> = self
+                        .cameras
+                        .iter()
+                        .map(|camera| camera.name.clone())
+                        .collect();
+                    for name in names.iter() {
+                        if ui.selectable_label(current == *name, name).clicked() {
+                            self.set_video_source(name.clone());
+                        }
+                    }
+                });
+        });
+        if self.cameras.is_empty() && self.cameras_loaded {
+            ui.weak("This machine has no camera that could be found.");
+        }
+        ui.add_space(4.0);
+
+        // The video codecs, in the order the offer names them.
+        let video_codecs = self.enabled_video_codecs();
+        for codec in video_codecs.iter() {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(codec.name()).strong());
+                ui.weak("H.264 (RFC 6184).");
+                if ui.small_button("▲").clicked() {
+                    self.move_video_codec(*codec, true);
+                }
+                if ui.small_button("▼").clicked() {
+                    self.move_video_codec(*codec, false);
+                }
+                if ui.small_button("×").clicked() {
+                    self.remove_video_codec(*codec);
+                }
+            });
+        }
+        let other_codecs: Vec<qsoftphone_media::VideoCodec> = qsoftphone_media::VideoCodec::ALL
+            .iter()
+            .filter(|codec| !video_codecs.contains(codec))
+            .copied()
+            .collect();
+        if !other_codecs.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("Add a codec:");
+                let mut choice = other_codecs[0];
+                egui::ComboBox::from_id_salt("add_video_codec")
+                    .selected_text(choice.name())
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for codec in other_codecs.iter() {
+                            if ui
+                                .selectable_label(choice == *codec, codec.name())
+                                .clicked()
+                            {
+                                choice = *codec;
+                            }
+                        }
+                    });
+                if ui.button("Add").clicked() {
+                    self.add_video_codec(choice);
+                }
+            });
+        }
+        ui.add_space(10.0);
+
         self.draw_statuses(ui);
     }
 }
@@ -6720,6 +6973,24 @@ impl QSoftphoneApp {
             status.remote,
             status.microphone,
             status.speaker,
+            status.problem
+        ))
+    }
+
+    /// What the video of the active call is doing.
+    pub fn video_of_active(&self) -> Option<String> {
+        let call = self.active_call()?;
+        let status = self.calls.video_status(&call.account_id, &call.call_id)?;
+        Some(format!(
+            "codec={:?} pt={} port={} remote={:?} source={:?} sent={} received={} lost={} problem={:?}",
+            status.codec.map(|codec| codec.name()),
+            status.payload_type,
+            status.port,
+            status.remote,
+            status.source,
+            status.frames_sent,
+            status.frames_received,
+            status.frames_lost,
             status.problem
         ))
     }
@@ -7085,6 +7356,56 @@ fn silence_diagnosis(status: &qsoftphone_media::MediaStatus) -> Option<String> {
 ///
 /// `readout` says whether the number in decibels is painted next to
 /// the bar. When it is, the number is given room in the layout: a
+/// The picture on the call page.
+///
+/// The frame comes off the video stream as an I420 picture, is turned
+/// into RGBA, and is put into a texture. The texture is kept between the
+/// frames: a new one every frame would make the graphics card upload a
+/// picture that has not changed.
+///
+/// The panel is a function of its own so that the picture can be proved
+/// on its own — the frame that reaches the screen is the one the video
+/// stream gave, and the texture that carries it is the same one from one
+/// frame to the next.
+fn draw_video_panel(
+    ui: &mut egui::Ui,
+    status: Option<&qsoftphone_media::VideoStatus>,
+    frame: Option<&qsoftphone_media::VideoFrame>,
+    texture: &mut Option<egui::TextureHandle>,
+) {
+    if let Some(status) = status {
+        ui.label(
+            egui::RichText::new(status.summary())
+                .small()
+                .color(egui::Color32::GRAY),
+        );
+    }
+    let Some(frame) = frame else {
+        return;
+    };
+    let rgba = frame.to_rgba();
+    let size = [frame.width as usize, frame.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+    let handle = match texture {
+        Some(handle) => {
+            handle.set(image, egui::TextureOptions::LINEAR);
+            handle.clone()
+        }
+        None => {
+            let handle = ui
+                .ctx()
+                .load_texture("call-video", image, egui::TextureOptions::LINEAR);
+            *texture = Some(handle.clone());
+            handle
+        }
+    };
+    // The picture keeps its own shape: a wide camera and a tall one are
+    // both cameras.
+    let ratio = frame.height as f32 / frame.width.max(1) as f32;
+    let width = 320.0_f32.min(ui.available_width());
+    ui.add(egui::Image::from_texture(&handle).fit_to_exact_size(egui::vec2(width, width * ratio)));
+}
+
 /// number painted outside the space the bar was given lands on top of
 /// whatever comes next, and two pieces of text on top of each other
 /// are two unreadable pieces of text.
@@ -7732,6 +8053,37 @@ fn media_config_of(config: &AppConfig) -> qsoftphone_media::MediaConfig {
     }
 }
 
+/// The video settings, read out of the settings file.
+///
+/// The same rule as the sound settings: the file keeps the codecs as
+/// names, and the media plane wants them as its own type.
+fn video_config_of(config: &AppConfig) -> qsoftphone_media::VideoConfig {
+    let codecs: Vec<qsoftphone_media::VideoCodec> = config
+        .video
+        .codecs
+        .iter()
+        .filter_map(|name| qsoftphone_media::VideoCodec::from_name(name))
+        .collect();
+
+    // An empty or unusable list is not a reason to have no picture: the
+    // default speaks the one codec there is.
+    let codecs = if codecs.is_empty() {
+        qsoftphone_media::VideoCodec::ALL.to_vec()
+    } else {
+        codecs
+    };
+
+    qsoftphone_media::VideoConfig {
+        codecs,
+        source: Some(config.video.source.clone()).filter(|n| !n.trim().is_empty()),
+        bitrate: config.video.bitrate,
+        framerate: config.video.framerate,
+        width: config.video.width,
+        height: config.video.height,
+        enabled: config.video.enabled,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7951,10 +8303,17 @@ mod tests {
         // The window is the size the app opens at: without a screen
         // rect, egui lays the central panel out with no height at
         // all, and everything below the first row is culled.
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1100.0, 700.0),
-        ));
+        //
+        // A caller that gives a screen rect of its own keeps it: a
+        // settings page that is taller than the window scrolls, and a
+        // test that wants to see the bottom of the page needs a
+        // window that is tall enough to hold it.
+        if input.screen_rect.is_none() {
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1100.0, 700.0),
+            ));
+        }
         // The call bar is a window of its own, and eframe on the
         // desktop gives it one: the viewports are **not** embedded.
         // A test that embedded it would draw the bar inside the app's
@@ -9325,6 +9684,7 @@ mod tests {
             endpoint,
             qsoftphone_sip::PublicAddress::default(),
             sessions.media_config_handle(),
+            sessions.video_config_handle(),
             sessions.auto_answer_handle(),
         );
         sessions.insert("acct-ui-1", session);
@@ -9456,6 +9816,7 @@ mod tests {
             endpoint,
             qsoftphone_sip::PublicAddress::default(),
             sessions.media_config_handle(),
+            sessions.video_config_handle(),
             sessions.auto_answer_handle(),
         );
         session.remember_blf(qsoftphone_sip::blf::BlfSubscription {
@@ -12293,10 +12654,16 @@ mod tests {
         app.view = View::Settings;
         app.echo_test = EchoTest::Running;
 
-        // The settings page is longer than the window and the echo
-        // test is at the bottom of it, so the page is scrolled the way
-        // a user scrolls it: with the wheel, over the page.
-        for _ in 0..12 {
+        // The settings page is longer than the window, so the page is
+        // scrolled the way a user scrolls it: with the wheel, over the
+        // page. How far that is depends on what the page holds — every
+        // setting makes it longer — so the scroll stops as soon as the
+        // echo test is in sight, the way a user stops.
+        let mut text = screen_text(&frame(&mut app, &ctx));
+        for _ in 0..40 {
+            if text.contains("Speak now") {
+                break;
+            }
             let mut input = egui::RawInput::default();
             input
                 .events
@@ -12309,11 +12676,9 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             });
             let _ = frame_with(&mut app, &ctx, input);
+            text = screen_text(&frame(&mut app, &ctx));
         }
 
-        let output = frame(&mut app, &ctx);
-
-        let text = screen_text(&output);
         assert!(
             text.contains("Speak now"),
             "the echo test does not ask the user to speak:\n{text}"
@@ -12738,6 +13103,141 @@ mod tests {
         assert!(text.contains("Media:"), "no media line:\n{text}");
         assert!(text.contains("Mute mic"), "no microphone button:\n{text}");
         assert!(text.contains("Mute speaker"), "no speaker button:\n{text}");
+    }
+
+    /// Run one frame of the UI in a window tall enough for the whole
+    /// settings page.
+    ///
+    /// The settings page scrolls, and a widget that is scrolled out of
+    /// sight is not painted — so a test that wants to see the bottom of
+    /// the page needs a window that is tall enough to hold it.
+    fn tall_frame(app: &mut QSoftphoneApp, ctx: &egui::Context) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1100.0, 3000.0),
+            )),
+            ..Default::default()
+        };
+        frame_with(app, ctx, input)
+    }
+
+    /// The video is on the settings page: the switch, the camera and the
+    /// codec.
+    ///
+    /// The picture is a second stream beside the audio, and everything
+    /// about it is global, the way the sound settings are: the camera
+    /// is a device of the machine, not of an account.
+    #[tokio::test]
+    async fn the_settings_page_holds_the_video_codecs_and_the_camera() {
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        let ctx = egui::Context::default();
+        app.view = View::Settings;
+        let output = tall_frame(&mut app, &ctx);
+        let text = screen_text(&output);
+
+        assert!(text.contains("VIDEO"), "the video is cut off:\n{text}");
+        assert!(
+            text.contains("Send the picture"),
+            "the picture switch is cut off:\n{text}"
+        );
+        assert!(
+            text.contains("Camera"),
+            "the camera picker is cut off:\n{text}"
+        );
+        assert!(text.contains("H264"), "the video codec is cut off:\n{text}");
+    }
+
+    /// The video settings reach the call layer and the settings file.
+    ///
+    /// The call layer keeps a copy of the settings, and a copy that is
+    /// not the one the user has just changed is a copy that offers the
+    /// old picture.
+    #[tokio::test]
+    async fn the_video_settings_are_saved_and_reach_the_call_layer() {
+        let (mut app, _bus) = build_app_in_own_folder("video", tokio::runtime::Handle::current());
+
+        app.set_video_enabled(true);
+        app.set_video_source("HP TrueVision HD Camera".to_string());
+
+        assert!(app.config.video.enabled, "the picture was not turned on");
+        assert_eq!(
+            app.config.video.source, "HP TrueVision HD Camera",
+            "the camera was not chosen"
+        );
+
+        let video = app.calls.video_config();
+        assert!(
+            video.enabled,
+            "the call layer was not told about the picture"
+        );
+        assert_eq!(
+            video.source.as_deref(),
+            Some("HP TrueVision HD Camera"),
+            "the call layer still has the old camera"
+        );
+
+        // And the settings file has it: a switch that is only in the
+        // memory is a switch that is off again tomorrow.
+        let saved =
+            AppConfig::load(&app.paths.config_file()).expect("the settings file was written");
+        assert!(saved.video.enabled, "the picture was not saved");
+        assert_eq!(saved.video.source, "HP TrueVision HD Camera");
+    }
+
+    #[tokio::test]
+    async fn the_last_video_codec_cannot_be_turned_off() {
+        // A call with no video codec has no picture in it.
+        let (mut app, _bus) = build_app(tokio::runtime::Handle::current());
+        app.remove_video_codec(qsoftphone_media::VideoCodec::H264);
+        assert!(
+            !app.enabled_video_codecs().is_empty(),
+            "a video codec has to stay on"
+        );
+    }
+
+    /// The picture reaches the screen.
+    ///
+    /// The frame comes off the video stream as an I420 picture, is
+    /// turned into RGBA, and is put into a texture. The texture is kept
+    /// between the frames: a new one every frame would make the
+    /// graphics card upload a picture that has not changed.
+    #[tokio::test]
+    async fn the_picture_reaches_the_screen() {
+        let ctx = egui::Context::default();
+        let mut texture: Option<egui::TextureHandle> = None;
+        let frame = qsoftphone_media::VideoFrame::new(64, 48);
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_video_panel(ui, None, Some(&frame), &mut texture);
+        });
+        output.textures_delta.clear();
+        let first = texture.clone();
+        assert!(first.is_some(), "the picture did not reach the screen");
+
+        // The same picture, the same texture.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_video_panel(ui, None, Some(&frame), &mut texture);
+        });
+        output.textures_delta.clear();
+        assert!(
+            first == texture,
+            "the texture was made again for the same picture"
+        );
     }
 
     // The meter and the label that follows it: a regression test for a

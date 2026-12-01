@@ -110,6 +110,7 @@ async fn forwarding_endpoint(
         },
         PublicAddress::default(),
         registry.media_config_handle(),
+        registry.video_config_handle(),
         registry.auto_answer_handle(),
     );
     let (bus, updates) = CallBus::new();

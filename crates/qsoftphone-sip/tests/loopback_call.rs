@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use qsoftphone_core::model::account::Account;
 use qsoftphone_core::model::call_event::CallEventType;
+use qsoftphone_media::h264::{H264Encoder, nal_units, parameter_sets_base64};
+use qsoftphone_media::{VideoCodec, VideoConfig, VideoFrame};
 use qsoftphone_sip::{CallBus, CallManager, MessageBus, RegistrationManager, SessionRegistry};
 use tokio::net::UdpSocket;
 
@@ -65,6 +67,94 @@ m=audio 50344 RTP/AVP 8 101\r\n\
 a=rtpmap:8 PCMA/8000\r\n\
 a=rtpmap:101 telephone-event/8000\r\n\
 a=ptime:20\r\n";
+
+/// The offer the peer sends when it wants to show a picture.
+///
+/// The audio is the same as [`PEER_ALAW_OFFER`]; the `m=video` line is
+/// what makes it a call with a picture in it. H.264 on a dynamic
+/// payload type, with the parameters RFC 6184 asks for.
+const PEER_VIDEO_OFFER: &str = "v=0\r\n\
+o=- 124519 124520 IN IP4 127.0.0.1\r\n\
+s=asterisk\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 50344 RTP/AVP 8 101\r\n\
+a=rtpmap:8 PCMA/8000\r\n\
+a=rtpmap:101 telephone-event/8000\r\n\
+a=ptime:20\r\n\
+m=video 50345 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n";
+
+/// The width of the picture the peer sends.
+const PICTURE_WIDTH: u32 = 160;
+
+/// The height of the picture the peer sends.
+const PICTURE_HEIGHT: u32 = 120;
+
+/// The picture the peer shows, and the parameter sets that describe it.
+///
+/// The peer puts the sequence parameter set and the picture parameter
+/// set in its SDP — RFC 6184 §8.2.2 — and sends the picture **without**
+/// them, which is what a peer that does that does. A client that has
+/// not read the sets out of the offer cannot make a picture of it.
+struct PeerPicture {
+    /// The value of the `sprop-parameter-sets` parameter.
+    parameter_sets: String,
+    /// The NAL unit of the picture itself.
+    slice: Vec<u8>,
+}
+
+/// The picture the peer shows, and the parameter sets that describe it.
+fn peer_picture() -> PeerPicture {
+    let mut encoder =
+        H264Encoder::new(PICTURE_WIDTH, PICTURE_HEIGHT, 2_000_000, 15).expect("the encoder");
+    let frame = VideoFrame::new(PICTURE_WIDTH, PICTURE_HEIGHT);
+    let keyframe = encoder.encode(&frame).expect("the access unit");
+    let units = nal_units(&keyframe);
+    assert_eq!(units.len(), 3, "the keyframe is not SPS, PPS and an IDR");
+    PeerPicture {
+        parameter_sets: parameter_sets_base64(&[&units[0], &units[1]]),
+        slice: units[2].clone(),
+    }
+}
+
+/// The peer's offer, with the parameter sets in it.
+///
+/// The `sprop-parameter-sets` go into the `fmtp` line of the video,
+/// after the parameters the codec itself has (RFC 6184 §8.2.2).
+fn peer_video_offer_with(parameter_sets: &str) -> String {
+    PEER_VIDEO_OFFER.replace(
+        "profile-level-id=42e01f\r\n",
+        &format!("profile-level-id=42e01f;sprop-parameter-sets={parameter_sets}\r\n"),
+    )
+}
+
+/// The video port an SDP names, if it names one.
+fn video_port_of(sdp: &str) -> Option<u16> {
+    sdp.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("m=video ")?;
+        rest.split_whitespace().next()?.parse::<u16>().ok()
+    })
+}
+
+/// The RTP packet of one NAL unit.
+///
+/// The header is the twelve bytes of RFC 3550 §5.1: the version and
+/// the padding in the first byte, the marker bit and the payload type
+/// in the second, and then the sequence number, the timestamp and the
+/// synchronisation source.
+fn rtp_packet(sequence: u16, timestamp: u32, ssrc: u32, marker: bool, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 12];
+    bytes[0] = 0x80;
+    // The payload type 96 is the one H.264 is offered on.
+    bytes[1] = 0x60 | if marker { 0x80 } else { 0 };
+    bytes[2..4].copy_from_slice(&sequence.to_be_bytes());
+    bytes[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    bytes[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
 
 /// The value of a header in a raw SIP message.
 fn header_value(message: &str, name: &str) -> Option<String> {
@@ -550,6 +640,29 @@ struct PeerOptions {
     /// Event` for the presence package, and the lamp goes on the call
     /// state alone.
     presence_basic: Option<&'static str>,
+    /// Whether the peer refuses an offer that carries a picture.
+    ///
+    /// A server that does not want the video says so with a `501 Not
+    /// Implemented` — and the client is expected to place the call
+    /// again without the picture rather than to lose the call (§7).
+    ///
+    /// `false` — the ordinary case — is a peer that takes the picture
+    /// when it is offered.
+    refuse_video: bool,
+    /// Whether the peer's own offer carries a picture.
+    ///
+    /// `false` — the ordinary case — is a call with no picture in it.
+    offer_video: bool,
+    /// Whether the peer sends a picture of its own.
+    ///
+    /// The peer puts the parameter sets in its offer — RFC 6184 §8.2.2 —
+    /// and sends the picture without them, which is what a peer that
+    /// does that does. The client can only read the picture if the sets
+    /// went from the offer to the decoder.
+    ///
+    /// `false` — the ordinary case — is a peer that never sends a
+    /// picture.
+    send_picture: bool,
 }
 
 /// A registrar and call agent on one socket.
@@ -560,6 +673,9 @@ async fn run_peer(socket: UdpSocket, observations: Arc<Mutex<Observations>>, opt
     let peer_addr = socket.local_addr().expect("peer addr");
     let mut buf = vec![0u8; 65535];
     let mut client: Option<std::net::SocketAddr> = None;
+    // The picture the peer shows, when it shows one. It is made once:
+    // the parameter sets and the picture have to be of the same stream.
+    let picture = options.send_picture.then(peer_picture);
     // The dialogs the peer is in, keyed by SIP Call-ID.
     //
     // A test can have more than one call up at a time — the attended
@@ -602,6 +718,18 @@ async fn run_peer(socket: UdpSocket, observations: Arc<Mutex<Observations>>, opt
                     .send_to(ack.as_bytes(), from)
                     .await
                     .expect("peer ACK");
+
+                // The picture, to the video port the answer named. The
+                // parameter sets went in the offer, so the picture is
+                // sent without them — which is the whole point of the
+                // rule.
+                if let Some(picture) = &picture {
+                    if let Some(port) = video_port_of(&text) {
+                        let packet = rtp_packet(1, 90_000, 0x1122_3344, true, &picture.slice);
+                        let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                        socket.send_to(&packet, target).await.expect("peer picture");
+                    }
+                }
 
                 // The dialog is established on the peer's side now, so
                 // the DTMF can follow the ACK.
@@ -754,6 +882,34 @@ async fn run_peer(socket: UdpSocket, observations: Arc<Mutex<Observations>>, opt
                         .send_to(message.as_bytes(), from)
                         .await
                         .expect("re-INVITE reply");
+                    continue;
+                }
+
+                // A server that does not want the picture says so with
+                // a `501 Not Implemented` (RFC 3261 §21).
+                //
+                // The answer comes **before** the challenge and before
+                // the dialog is made: a refused offer is not a dialog.
+                // The client is expected to place the call again
+                // without the video — a user who turned the camera on
+                // dialled a person, not a video codec.
+                //
+                // The refusal comes before the challenge on purpose. A
+                // peer that challenged first would see the retry
+                // without the video challenged as well, and the client
+                // would be answering a challenge to an offer that was
+                // never refused.
+                if options.refuse_video && text.contains("m=video") {
+                    let message = response(&text, "501 Not Implemented", &[], "");
+                    observations
+                        .lock()
+                        .expect("observations lock")
+                        .sent
+                        .push(message.clone());
+                    socket
+                        .send_to(message.as_bytes(), from)
+                        .await
+                        .expect("501 reply");
                     continue;
                 }
 
@@ -964,6 +1120,18 @@ async fn run_peer(socket: UdpSocket, observations: Arc<Mutex<Observations>>, opt
                 // telephone-event. No µ-law — so an answer that says
                 // µ-law is invalid (RFC 3264 §6), and Asterisk hangs up
                 // with a BYE right after the 200 OK.
+                //
+                // With a picture in it, the offer carries an `m=video`
+                // line as well — and that is what the client answers.
+                let body = if let Some(picture) = &picture {
+                    // The parameter sets go in the offer, and the
+                    // picture is sent without them.
+                    peer_video_offer_with(&picture.parameter_sets)
+                } else if options.offer_video {
+                    PEER_VIDEO_OFFER.to_string()
+                } else {
+                    PEER_ALAW_OFFER.to_string()
+                };
                 let invite = format!(
                     concat!(
                         "INVITE sip:104@{addr} SIP/2.0\r\n",
@@ -980,8 +1148,8 @@ async fn run_peer(socket: UdpSocket, observations: Arc<Mutex<Observations>>, opt
                         "{body}"
                     ),
                     addr = peer_addr,
-                    length = PEER_ALAW_OFFER.len(),
-                    body = PEER_ALAW_OFFER,
+                    length = body.len(),
+                    body = body,
                 );
                 socket
                     .send_to(invite.as_bytes(), address)
@@ -1262,6 +1430,9 @@ async fn the_busy_lamp_field_says_whether_the_extension_is_on_a_call() {
             // The extension is on a call.
             blf_state: Some("confirmed"),
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -1383,6 +1554,9 @@ async fn an_extension_that_is_not_there_is_offline() {
             blf_state: Some("terminated"),
             // ...and its device is gone.
             presence_basic: Some("closed"),
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -1458,6 +1632,9 @@ async fn an_extension_that_is_there_and_has_no_call_is_free() {
             blf_state: Some("terminated"),
             // ...and its device is there.
             presence_basic: Some("open"),
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -1535,6 +1712,9 @@ async fn a_subscribe_that_is_challenged_is_sent_again_with_the_credentials() {
             // The extension is on a call.
             blf_state: Some("confirmed"),
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -1689,6 +1869,9 @@ async fn a_server_that_does_not_serve_the_package_leaves_the_lamp_dark() {
             // The server does not serve the package.
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -1810,6 +1993,9 @@ async fn an_outgoing_call_connects_and_hangs_up() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -1905,6 +2091,412 @@ async fn an_outgoing_call_connects_and_hangs_up() {
     );
 }
 
+/// A server that refuses the picture does not cost the call.
+///
+/// The camera was on, so the offer carried an `m=video` line beside the
+/// `m=audio` one. The peer answered `501 Not Implemented` — and the
+/// client placed the call again without the picture. The user still
+/// gets to talk to the person they dialled: a refused video is a
+/// nuisance, not a failed call.
+#[tokio::test]
+async fn a_server_that_refuses_the_picture_does_not_cost_the_call() {
+    init_tracing();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("peer socket");
+    let peer_addr = socket.local_addr().expect("peer addr");
+    let observations = Arc::new(Mutex::new(Observations::default()));
+    tokio::spawn(run_peer(
+        socket,
+        observations.clone(),
+        PeerOptions {
+            call_back: false,
+            dtmf: None,
+            challenge_invite: false,
+            challenge_subscribe: false,
+            transfer: None,
+            public_address: None,
+            bye_status: None,
+            early_media: false,
+            cancel_the_call: false,
+            ring_for: None,
+            ring_delay: None,
+            blf_state: None,
+            presence_basic: None,
+            refuse_video: true,
+            offer_video: false,
+            send_picture: false,
+        },
+    ));
+
+    let handle = tokio::runtime::Handle::current();
+    let mut stack = stack(handle);
+
+    let mut account = Account::new("Office", peer_addr.to_string(), "104", "secret", "udp");
+    account.id = "acct-video".to_string();
+    stack.registrations.start(&account, 0);
+
+    // The registration has to land before a call can go out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The camera is on, so the offer carries the picture.
+    stack.calls.set_video_config(VideoConfig {
+        codecs: vec![VideoCodec::H264],
+        enabled: true,
+        ..VideoConfig::default()
+    });
+
+    let mut seen = Vec::new();
+    stack
+        .calls
+        .place_call(&account.id, "100")
+        .expect("the call was placed");
+
+    // The peer saw two offers: the first with the picture, the second
+    // without it.
+    let invites = wait_for_requests(&observations, "INVITE", 2).await;
+    assert!(
+        invites.len() >= 2,
+        "the call was not placed again: the peer saw {} offers",
+        invites.len()
+    );
+    assert!(
+        invites[0].contains("m=video"),
+        "the first offer did not carry the picture"
+    );
+    assert!(
+        !invites[1].contains("m=video"),
+        "the second offer still carried the picture"
+    );
+
+    // The refused call ended with the refusal — and with nothing else.
+    let ended = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::CallEnded,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the refused call never ended");
+    assert_eq!(ended.sip_code, 501, "the refusal was not reported as a 501");
+
+    // And the call that was placed again was answered.
+    let answered = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::CallAnswered,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the call was never answered");
+    assert_ne!(
+        answered.call_id, ended.call_id,
+        "the refused call was not replaced by a new one"
+    );
+
+    // The new call has no picture: there is no video to show.
+    assert!(
+        stack
+            .calls
+            .video_status(&account.id, &answered.call_id)
+            .is_none(),
+        "the call that was placed again still has a video"
+    );
+}
+
+/// Wait until the peer has received `count` requests of `method`.
+///
+/// The peer answers the first offer with a refusal and the second one
+/// with an acceptance, so the two offers do not arrive at the same
+/// moment — the test has to wait for the second.
+async fn wait_for_requests(
+    observations: &Arc<Mutex<Observations>>,
+    method: &str,
+    count: usize,
+) -> Vec<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = observations
+            .lock()
+            .expect("observations lock")
+            .requests(method);
+        if seen.len() >= count || std::time::Instant::now() >= deadline {
+            return seen;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A call that carries a picture is answered with a picture.
+///
+/// The peer offered H.264 and the camera is on, so the answer has an
+/// `m=video` line of its own — RFC 3264 §6: the answer names the media
+/// the offer listed, and here that includes the video.
+#[tokio::test]
+async fn an_incoming_call_that_carries_a_picture_is_answered_with_one() {
+    init_tracing();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("peer socket");
+    let peer_addr = socket.local_addr().expect("peer addr");
+    let observations = Arc::new(Mutex::new(Observations::default()));
+    tokio::spawn(run_peer(
+        socket,
+        observations.clone(),
+        PeerOptions {
+            call_back: true,
+            dtmf: None,
+            challenge_invite: false,
+            challenge_subscribe: false,
+            transfer: None,
+            public_address: None,
+            bye_status: None,
+            early_media: false,
+            cancel_the_call: false,
+            ring_for: None,
+            ring_delay: None,
+            blf_state: None,
+            presence_basic: None,
+            refuse_video: false,
+            offer_video: true,
+            send_picture: false,
+        },
+    ));
+
+    let handle = tokio::runtime::Handle::current();
+    let mut stack = stack(handle);
+
+    let mut account = Account::new("Office", peer_addr.to_string(), "104", "secret", "udp");
+    account.id = "acct-video-in".to_string();
+    stack.registrations.start(&account, 0);
+
+    // The camera is on before the call comes in: the answer is built
+    // when the user answers, and the picture has to be in it by then.
+    stack.calls.set_video_config(VideoConfig {
+        codecs: vec![VideoCodec::H264],
+        enabled: true,
+        ..VideoConfig::default()
+    });
+
+    let mut seen = Vec::new();
+    let incoming = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::IncomingCall,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the incoming call never arrived");
+
+    stack
+        .calls
+        .answer(&account.id, &incoming.call_id)
+        .expect("answer");
+
+    let answered = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::CallAnswered,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(answered.is_some(), "the call was never confirmed");
+
+    // The answer the peer got carries the picture.
+    let answer = observations
+        .lock()
+        .expect("observations lock")
+        .response("200 OK")
+        .expect("the peer never got the answer");
+    assert!(
+        answer.contains("m=video"),
+        "the answer has no picture in it:\n{answer}"
+    );
+    assert!(
+        answer.contains("H264"),
+        "the answer does not name the codec:\n{answer}"
+    );
+    // And the video port is the one the socket is bound to: a port that
+    // is named but not bound is a port the peer's picture disappears
+    // into.
+    let port = stack
+        .calls
+        .video_status(&account.id, &incoming.call_id)
+        .map(|status| status.port)
+        .unwrap_or_default();
+    assert_ne!(port, 0, "the answer named no video port");
+    assert!(
+        answer.contains(&format!("m=video {port} ")),
+        "the answer names a port that is not the one that is bound:\n{answer}"
+    );
+}
+
+/// The parameter sets of the peer reach the decoder.
+///
+/// The peer puts the sequence parameter set and the picture parameter
+/// set in its offer — RFC 6184 §8.2.2 — and sends the picture without
+/// them. The picture comes back only if the sets went from the offer
+/// to the decoder: without them there is nothing to decode.
+#[tokio::test]
+async fn the_parameter_sets_of_the_peer_reach_the_decoder() {
+    init_tracing();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("peer socket");
+    let peer_addr = socket.local_addr().expect("peer addr");
+    let observations = Arc::new(Mutex::new(Observations::default()));
+    tokio::spawn(run_peer(
+        socket,
+        observations.clone(),
+        PeerOptions {
+            call_back: true,
+            dtmf: None,
+            challenge_invite: false,
+            challenge_subscribe: false,
+            transfer: None,
+            public_address: None,
+            bye_status: None,
+            early_media: false,
+            cancel_the_call: false,
+            ring_for: None,
+            ring_delay: None,
+            blf_state: None,
+            presence_basic: None,
+            refuse_video: false,
+            offer_video: true,
+            send_picture: true,
+        },
+    ));
+
+    let handle = tokio::runtime::Handle::current();
+    let mut stack = stack(handle);
+
+    let mut account = Account::new("Office", peer_addr.to_string(), "104", "secret", "udp");
+    account.id = "acct-video-sets".to_string();
+    stack.registrations.start(&account, 0);
+
+    // The camera is on: the answer is built with the picture in it, and
+    // the video session is the one that holds the decoder.
+    stack.calls.set_video_config(VideoConfig {
+        codecs: vec![VideoCodec::H264],
+        enabled: true,
+        ..VideoConfig::default()
+    });
+
+    let mut seen = Vec::new();
+    let incoming = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::IncomingCall,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the incoming call never arrived");
+
+    stack
+        .calls
+        .answer(&account.id, &incoming.call_id)
+        .expect("answer");
+
+    // The peer sends its picture as soon as the call is answered, and
+    // the picture comes back only if the parameter sets were read out
+    // of the offer and given to the decoder.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut received = 0usize;
+    while std::time::Instant::now() < deadline {
+        received = stack
+            .calls
+            .video_status(&account.id, &incoming.call_id)
+            .map(|status| status.frames_received)
+            .unwrap_or_default();
+        if received > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        received > 0,
+        "the picture of the peer never came back: the parameter sets did not reach the decoder"
+    );
+}
+
+/// A call that carries no picture is answered with no picture.
+///
+/// The peer offered audio only. RFC 3264 §6: the answer may only name
+/// media the offer listed, and the offer listed no video.
+#[tokio::test]
+async fn an_incoming_call_without_a_picture_is_answered_without_one() {
+    init_tracing();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("peer socket");
+    let peer_addr = socket.local_addr().expect("peer addr");
+    let observations = Arc::new(Mutex::new(Observations::default()));
+    tokio::spawn(run_peer(
+        socket,
+        observations.clone(),
+        PeerOptions {
+            call_back: true,
+            dtmf: None,
+            challenge_invite: false,
+            challenge_subscribe: false,
+            transfer: None,
+            public_address: None,
+            bye_status: None,
+            early_media: false,
+            cancel_the_call: false,
+            ring_for: None,
+            ring_delay: None,
+            blf_state: None,
+            presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
+        },
+    ));
+
+    let handle = tokio::runtime::Handle::current();
+    let mut stack = stack(handle);
+
+    let mut account = Account::new("Office", peer_addr.to_string(), "104", "secret", "udp");
+    account.id = "acct-video-off".to_string();
+    stack.registrations.start(&account, 0);
+
+    // The camera is on, but the peer did not offer a picture — and a
+    // peer that did not ask for one does not get one.
+    stack.calls.set_video_config(VideoConfig {
+        codecs: vec![VideoCodec::H264],
+        enabled: true,
+        ..VideoConfig::default()
+    });
+
+    let mut seen = Vec::new();
+    let incoming = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::IncomingCall,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the incoming call never arrived");
+
+    stack
+        .calls
+        .answer(&account.id, &incoming.call_id)
+        .expect("answer");
+
+    let answered = wait_for(
+        &mut seen,
+        &mut stack.calls,
+        CallEventType::CallAnswered,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(answered.is_some(), "the call was never confirmed");
+
+    let answer = observations
+        .lock()
+        .expect("observations lock")
+        .response("200 OK")
+        .expect("the peer never got the answer");
+    assert!(
+        !answer.contains("m=video"),
+        "the answer has a picture the offer did not ask for:\n{answer}"
+    );
+}
+
 /// The account's own headers go out on the call.
 ///
 /// A PBX often wants something on the INVITE that the SIP headers do
@@ -1933,6 +2525,9 @@ async fn the_call_goes_out_with_the_accounts_own_headers() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2022,6 +2617,9 @@ async fn a_header_with_a_broken_name_does_not_go_out() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2100,6 +2698,9 @@ async fn an_account_with_no_headers_sends_none() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2170,6 +2771,9 @@ async fn an_incoming_call_rings_before_the_user_answers() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2222,11 +2826,12 @@ async fn an_incoming_call_rings_before_the_user_answers() {
     // §5.4: the 180 Ringing went out before the user answered. The
     // peer recorded it already — the answer below has not happened
     // yet.
+    //
+    // The wait is honest: the `180` is put on the wire by the
+    // dialog's own handler, on a task of its own, so it is not there
+    // the very moment the event arrives. A peer waits for it too.
     assert!(
-        observations
-            .lock()
-            .expect("observations lock")
-            .saw_response("180 Ringing"),
+        wait_for_response(&observations, "180 Ringing").await,
         "the peer never got the 180 Ringing"
     );
 
@@ -2302,6 +2907,9 @@ async fn a_call_is_held_with_a_re_invite_that_says_send_only() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2425,6 +3033,9 @@ async fn a_ringing_incoming_call_is_declined_when_it_is_hung_up() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2496,6 +3107,9 @@ async fn a_dtmf_digit_arrives_as_an_event() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2556,6 +3170,9 @@ async fn a_dtmf_digit_is_sent_as_an_info_request() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2654,6 +3271,9 @@ fn a_call_placed_off_the_runtime_does_not_take_the_app_down() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2729,6 +3349,9 @@ async fn a_challenged_invite_is_answered_with_the_account_digest() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -2826,6 +3449,29 @@ async fn wait_for_call(
     }
 }
 
+/// Wait for a response whose status line contains `fragment`.
+///
+/// The `180 Ringing` of §5.4 is put on the wire by the dialog's own
+/// handler, on a task of its own: it is not there the moment the call
+/// event arrives. A test that wants to know the peer has it waits for
+/// it, the way a peer waits for it.
+async fn wait_for_response(observations: &Arc<Mutex<Observations>>, fragment: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if observations
+            .lock()
+            .expect("observations lock")
+            .saw_response(fragment)
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Wait for the REFER the peer received.
 async fn wait_for_refer(observations: &Arc<Mutex<Observations>>) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -2913,6 +3559,9 @@ async fn an_in_dialog_request_carries_the_public_contact() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3008,6 +3657,9 @@ async fn a_bye_the_peer_does_not_know_still_ends_the_call() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3092,6 +3744,9 @@ async fn a_blind_transfer_reaches_the_peer_and_releases_the_original_call() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3191,6 +3846,9 @@ async fn the_attended_transfer_names_the_consultation() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3334,6 +3992,9 @@ async fn the_refer_goes_out_while_the_consultation_is_still_ringing() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3449,6 +4110,9 @@ async fn a_refer_to_a_call_that_has_not_rung_is_refused() {
             ring_delay: Some(800),
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3560,6 +4224,9 @@ async fn a_feature_code_transfer_is_typed_as_dtmf() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3633,6 +4300,9 @@ async fn a_transfer_that_cannot_route_leaves_the_original_call_up() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3722,6 +4392,9 @@ async fn a_call_can_be_held() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3858,6 +4531,9 @@ async fn a_ringing_call_can_be_redirected() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -3948,6 +4624,9 @@ async fn a_ringing_without_media_says_that_there_is_none() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -4009,6 +4688,9 @@ async fn a_ringing_with_media_says_that_there_is_some() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
@@ -4071,6 +4753,9 @@ async fn a_call_the_peer_cancels_ends() {
             ring_delay: None,
             blf_state: None,
             presence_basic: None,
+            refuse_video: false,
+            offer_video: false,
+            send_picture: false,
         },
     ));
 
